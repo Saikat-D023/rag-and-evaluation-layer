@@ -43,6 +43,11 @@
     },
     "evaluate": {
       "cache": false
+    },
+    "test": {
+      "dependsOn": [
+        "^build"
+      ]
     }
   }
 }

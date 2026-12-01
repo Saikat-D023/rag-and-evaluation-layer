@@ -38,3 +38,7 @@ yarn-error.log*
 *.pem
 test.pdf
 test.txt
+claude.md
+# Local Claude Code setup
+.claude/
+claude-prod-template/

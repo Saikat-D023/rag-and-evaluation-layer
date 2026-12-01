@@ -5,11 +5,14 @@
     "build": "turbo run build",
     "dev": "turbo run dev",
     "lint": "turbo run lint",
+    "typecheck": "turbo run check-types",
+    "test": "turbo run test",
     "format": "prettier --write \"**/*.{ts,tsx,md}\"",
     "check-types": "turbo run check-types",
     "ingest": "tsx scripts/ingest.ts",
     "test-rag": "tsx scripts/test-query.ts",
     "chat": "tsx scripts/chat.ts",
+    "security-probe": "tsx scripts/security-probe.ts",
     "evaluate": "turbo run evaluate --filter=@repo/rag-core"
   },
   "devDependencies": {
