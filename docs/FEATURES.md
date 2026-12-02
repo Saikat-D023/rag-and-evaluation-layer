@@ -77,4 +77,5 @@ Needs "Allow anonymous sign-ins" on in Supabase (Authentication → Sign In / Pr
 | Bulk ingest | `pnpm ingest` | prints `Ingestion complete`. Rows for `data/raw/*.txt` appear in `documents` |
 | Raw vector search | `pnpm test-rag` | prints `--- Top Results ---` and up to 2 results with a similarity percentage |
 | Terminal chat | `pnpm chat`, ask a question about `data/raw`, then `exit` | prints `Answer: ...` grounded in the docs |
-| Faithfulness eval | `pnpm evaluate` | per-question output, then `✅ Eval Complete! Average Faithfulness: N%`. A new `evaluation_runs` row with `metrics` and `per_question` |
+| Retrieval + answer eval | `EVAL_LABEL=<label> pnpm evaluate` | re-ingests `sample1.txt` (plus any missing distractors) for `eval-runner@example.com`. Prints one line per case for `vector` and `hybrid-rrf`, then a comparison table (Coverage@5/@10, Recall@5/@10, alpha-nDCG@10, answer nugget recall, faithfulness). Writes `docs/evals/<label>.md` and one `evaluation_runs` row per config |
+| Nugget build (one-time) | `pnpm exec tsx scripts/build-nuggets.ts` | adds `nuggets` to answerable cases in `qa-pairs.json` that lack them; with all present it changes nothing |

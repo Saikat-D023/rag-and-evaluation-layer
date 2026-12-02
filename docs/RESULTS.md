@@ -79,3 +79,22 @@ Measured with `pnpm evaluate` (label via `EVAL_LABEL`), which runs `scripts/run-
 
 \* After step 2 the 7 chunks line up with the 7 paragraphs, so `expected_chunks` was relabelled by paragraph. A fact in a paragraph's last sentence also accepts chunk k+1, which carries that sentence as overlap. Four of the five "multi" cases now fall inside a single chunk, so the "complete" column before and after step 2 measures different things.
 | 3. Hybrid = vector + Postgres full-text, fused with RRF k=60 (`step3-hybrid-rrf`, 2026-12-02) | 100.0% (28/28) | 80.0% (4/5) | 82.1% (23/28) | 71.9% (23/32) | 20.0% (1/5) | 0.0% (0/28) | 2.6 s / 6.7 s |
+
+### Step 4: nugget-based retrieval eval, vector-only vs hybrid-RRF (`step4-nuggets-vector-vs-rrf`, 2026-12-02)
+
+This follows the FreshStack method. Each answerable reference answer was split once by `gpt-4o` into 1-4 atomic nuggets, stored in `qa-pairs.json` (`scripts/build-nuggets.ts`). Single-fact answers keep 1 nugget instead of being padded. For each question, one `gpt-4o` call labels every chunk in the pooled top 10 of both configs against all nuggets (binary support), so both configs are scored on the same labels. Retrieval is ranked over a 444-chunk corpus: `sample1.txt` (7 chunks), plus `future-stuff.txt` and 10 public-domain Project Gutenberg excerpts in `data/raw/distractors/` (437 distractor chunks). `expected_chunks` and the hit metrics are gone; they were index labels that broke on re-chunking.
+
+| Metric | vector | hybrid-rrf |
+|---|---|---|
+| Coverage@5 | 0.982 | 1.000 |
+| Coverage@10 | 1.000 | 1.000 |
+| Recall@5 | 0.935 | 0.952 |
+| Recall@10 | 1.000 | 0.982 |
+| alpha-nDCG@10 (alpha=0.5) | 0.942 | 0.960 |
+| Answer nugget recall | 1.000 | 1.000 |
+| Faithfulness (non-refusals) | 75.0% (24/32) | 75.0% (24/32) |
+| Correctness (answerable) | 89.3% (25/28) | 85.7% (24/28) |
+| Refusal on out-of-scope | 20.0% (1/5) | 20.0% (1/5) |
+| Retrieve + answer p50 / p95 | 2.9 s / 6.0 s | 2.6 s / 6.3 s |
+
+How to read this: hybrid-RRF is slightly ahead on ranking (alpha-nDCG +0.018, Coverage@5 +0.018), but the gaps are one or two questions out of 28 (m03, m04). The distractors are fiction and a medical record, far from the RAG topic, so both retrievers find the relevant chunks almost every time. Separating the two configs would take topically close distractors. Answer nugget recall is saturated: gpt-4o-mini's long answers state every nugget, sometimes from general knowledge (m03 under vector covers 0.50 of the nuggets at @5 but 1.00 in the answer), and the faithfulness column catches that. Faithfulness and out-of-scope refusal are the real weak spots, and both come from the answer prompt, not retrieval.
