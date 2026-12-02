@@ -83,14 +83,13 @@ async function ensureEvalUser(): Promise<string> {
   return data.user.id;
 }
 
-async function ensureSampleDocument(userId: string) {
-  const { count, error } = await supabase
+async function reingestSampleDocument(userId: string) {
+  const { error } = await supabase
     .from("documents")
-    .select("id", { count: "exact", head: true })
+    .delete()
     .eq("user_id", userId)
     .eq("metadata->>source", SAMPLE_SOURCE);
   if (error) throw error;
-  if (count) return;
   const text = fs.readFileSync(
     path.join(ROOT, "data", "raw", SAMPLE_SOURCE),
     "utf8",
@@ -228,7 +227,7 @@ async function main() {
     ),
   ) as Case[];
   const userId = await ensureEvalUser();
-  await ensureSampleDocument(userId);
+  await reingestSampleDocument(userId);
   console.log(
     `Eval "${LABEL}": ${cases.length} cases in-process (retrieveHybrid k=3 -> generateAnswer), judge ${JUDGE_MODEL}`,
   );

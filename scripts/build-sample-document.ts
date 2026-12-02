@@ -12,7 +12,7 @@ const SOURCE_NAME = "What-is-RAG.txt";
 const OUT = path.join(ROOT, "packages", "rag-core", "sample-document.ts");
 
 async function main() {
-  const chunks = chunkText(fs.readFileSync(SOURCE_FILE, "utf8"), 500);
+  const chunks = chunkText(fs.readFileSync(SOURCE_FILE, "utf8"));
   const res = await fetch("https://api.openai.com/v1/embeddings", {
     method: "POST",
     headers: {

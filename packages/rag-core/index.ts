@@ -22,13 +22,63 @@ export function getRAGStatus(): ProjectStatus {
   };
 }
 
-export const chunkText = (text: string, size: number = 500): string[] => {
+export const chunkText = (
+  text: string,
+  maxChars = 800,
+  overlapSentences = 1,
+): string[] => {
+  const segmenter = new Intl.Segmenter("en", { granularity: "sentence" });
+  const sentences: { text: string; para: number }[] = [];
+  text
+    .split(/\r?\n\s*\r?\n/)
+    .map((p) => p.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .forEach((para, p) => {
+      for (const { segment } of segmenter.segment(para)) {
+        let s = segment.trim();
+        while (s.length > maxChars) {
+          const cut = s.lastIndexOf(" ", maxChars);
+          const at = cut > maxChars / 2 ? cut : maxChars;
+          sentences.push({ text: s.slice(0, at).trim(), para: p });
+          s = s.slice(at).trim();
+        }
+        if (s) sentences.push({ text: s, para: p });
+      }
+    });
+
+  const render = (group: typeof sentences) =>
+    group
+      .map((s, i) =>
+        i === 0
+          ? s.text
+          : (group[i - 1]!.para === s.para ? " " : "\n\n") + s.text,
+      )
+      .join("");
+
   const chunks: string[] = [];
-  let index = 0;
-  while (index < text.length) {
-    chunks.push(text.slice(index, index + size));
-    index += size;
+  let current: typeof sentences = [];
+  let fresh = 0;
+  const flush = () => {
+    if (fresh === 0) return;
+    chunks.push(render(current));
+    current = overlapSentences > 0 ? current.slice(-overlapSentences) : [];
+    fresh = 0;
+  };
+  for (const s of sentences) {
+    const last = current[current.length - 1];
+    const paraBreak = last !== undefined && last.para !== s.para;
+    const projected = render([...current, s]).length;
+    if (
+      fresh > 0 &&
+      (projected > maxChars ||
+        (paraBreak && render(current).length >= maxChars / 2))
+    )
+      flush();
+    if (render([...current, s]).length > maxChars) current = [];
+    current.push(s);
+    fresh++;
   }
+  flush();
   return chunks;
 };
 
@@ -36,7 +86,7 @@ export const processTextIntoChunks = (
   text: string,
   sourceName: string,
 ): Chunk[] => {
-  const rawStrings = chunkText(text, 500);
+  const rawStrings = chunkText(text);
   return rawStrings.map((str, i) => ({
     id: `${sourceName}-${i}`,
     text: str,
