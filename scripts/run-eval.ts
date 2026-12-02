@@ -9,7 +9,7 @@ import {
   processTextIntoChunks,
   retrieveHybrid,
   retrieveRelevantChunks,
-  supabase,
+  getSupabase,
   syncChunksWithEmbeddings,
 } from "../packages/rag-core";
 
@@ -105,7 +105,7 @@ let judgeCalls = 0;
 
 async function ensureEvalUser(): Promise<string> {
   for (let page = 1; ; page++) {
-    const { data, error } = await supabase.auth.admin.listUsers({
+    const { data, error } = await getSupabase().auth.admin.listUsers({
       page,
       perPage: 1000,
     });
@@ -114,7 +114,7 @@ async function ensureEvalUser(): Promise<string> {
     if (existing) return existing.id;
     if (data.users.length < 1000) break;
   }
-  const { data, error } = await supabase.auth.admin.createUser({
+  const { data, error } = await getSupabase().auth.admin.createUser({
     email: EVAL_EMAIL,
     password: randomBytes(24).toString("base64url"),
     email_confirm: true,
@@ -127,7 +127,7 @@ async function ensureEvalUser(): Promise<string> {
 
 async function ingestFile(userId: string, file: string) {
   const source = path.basename(file);
-  const { error } = await supabase
+  const { error } = await getSupabase()
     .from("documents")
     .delete()
     .eq("user_id", userId)
@@ -140,7 +140,7 @@ async function ingestFile(userId: string, file: string) {
 
 async function prepareCorpus(userId: string): Promise<number> {
   await ingestFile(userId, path.join(RAW, SAMPLE_SOURCE));
-  const { data, error } = await supabase
+  const { data, error } = await getSupabase()
     .from("documents")
     .select("metadata->>source")
     .eq("user_id", userId);
@@ -151,7 +151,7 @@ async function prepareCorpus(userId: string): Promise<number> {
     console.log(`ingesting distractor ${path.basename(file)}`);
     await ingestFile(userId, file);
   }
-  const { count, error: e } = await supabase
+  const { count, error: e } = await getSupabase()
     .from("documents")
     .select("id", { count: "exact", head: true })
     .eq("user_id", userId);
@@ -695,7 +695,7 @@ async function main() {
   );
 
   for (const name of CONFIG_NAMES) {
-    const { error } = await supabase.from("evaluation_runs").insert({
+    const { error } = await getSupabase().from("evaluation_runs").insert({
       user_id: userId,
       pipeline_config: {
         label: LABEL,

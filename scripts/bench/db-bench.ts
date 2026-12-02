@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { spawn, spawnSync } from "child_process";
 import { randomUUID } from "crypto";
-import { chunkText, supabase } from "../../packages/rag-core";
+import { chunkText, getSupabase } from "../../packages/rag-core";
 
 const ROOT = path.join(__dirname, "..", "..");
 for (const f of ["apps/web/.env.local", ".env.local", ".env"])
@@ -387,14 +387,14 @@ main().catch((e) => {
 });
 
 async function live(label: string) {
-  const { data: users, error } = await supabase.auth.admin.listUsers({ perPage: 1000 });
+  const { data: users, error } = await getSupabase().auth.admin.listUsers({ perPage: 1000 });
   if (error) throw error;
   const owner = users.users.find((u) => u.email === "eval-runner@example.com");
   if (!owner) throw new Error("eval-runner user not found: run the eval once first");
   const vectors = fs.readFileSync(VECTORS_PATH);
   const call = async (i: number) => {
     const t0 = performance.now();
-    const { data, error: e } = await supabase.rpc("match_documents", {
+    const { data, error: e } = await getSupabase().rpc("match_documents", {
       query_embedding: vectorLiteral(vectors, i),
       match_threshold: MATCH_THRESHOLD,
       match_count: MATCH_COUNT,

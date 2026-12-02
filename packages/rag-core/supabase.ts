@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import * as dotenv from 'dotenv';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -25,19 +25,18 @@ function loadEnv() {
 
 loadEnv();
 
-const supabaseUrl =
-    process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+let client: SupabaseClient | undefined;
 
-if (!supabaseUrl || !supabaseKey) {
-    console.error("DEBUG: Current Environment Variables:", {
-        URL: !!(process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL),
-        KEY: !!process.env.SUPABASE_SERVICE_ROLE_KEY,
-        CWD: process.cwd()
-    });
-    throw new Error(
-        "Missing Supabase environment variables. Expected SUPABASE_SERVICE_ROLE_KEY and either SUPABASE_URL or NEXT_PUBLIC_SUPABASE_URL."
-    );
+export function getSupabase(): SupabaseClient {
+    if (client) return client;
+    const supabaseUrl =
+        process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    if (!supabaseUrl || !supabaseKey) {
+        throw new Error(
+            "Missing Supabase environment variables. Expected SUPABASE_SERVICE_ROLE_KEY and either SUPABASE_URL or NEXT_PUBLIC_SUPABASE_URL."
+        );
+    }
+    client = createClient(supabaseUrl, supabaseKey);
+    return client;
 }
-
-export const supabase = createClient(supabaseUrl, supabaseKey);

@@ -2,7 +2,7 @@ import { ProjectStatus, Chunk } from "@repo/shared-types";
 import { OpenAI } from "openai";
 
 // 1. Import the shared client
-import { supabase } from "./supabase";
+import { getSupabase } from "./supabase";
 import { SAMPLE_DOCUMENT } from "./sample-document";
 
 // 2. Re-export everything from supabase so it's accessible externally
@@ -11,7 +11,6 @@ export * from "./supabase";
 // The OpenAI client will be instantiated locally per function using the provided apiKey
 // fallback to env is handled locally if needed.
 
-// --- Logic remains the same, but uses the imported 'supabase' ---
 
 export function getRAGStatus(): ProjectStatus {
   return {
@@ -100,7 +99,7 @@ export const ownedChunkId = (chunkId: string, userId?: string) =>
 
 export const insertChunks = async (chunks: Chunk[], userId?: string) => {
   console.log(`Upserting ${chunks.length} chunks to Supabase...`);
-  const { data, error } = await supabase.from("documents").upsert(
+  const { data, error } = await getSupabase().from("documents").upsert(
     chunks.map((c) => ({
       id: ownedChunkId(c.id, userId),
       user_id: userId,
@@ -139,7 +138,7 @@ export const syncChunksWithEmbeddings = async (
       };
     }),
   );
-  const { error } = await supabase
+  const { error } = await getSupabase()
     .from("documents")
     .upsert(enrichedChunks, { onConflict: "id" });
   if (error) throw error;
@@ -152,7 +151,7 @@ export const retrieveRelevantChunks = async (
   apiKey?: string,
 ) => {
   const queryEmbedding = await generateEmbeddings(query, apiKey);
-  const { data, error } = await supabase.rpc("match_documents", {
+  const { data, error } = await getSupabase().rpc("match_documents", {
     query_embedding: queryEmbedding,
     match_threshold: 0.15,
     match_count: limit,
@@ -205,7 +204,7 @@ export const retrieveKeyword = async (
   limit = 3,
   userId?: string,
 ): Promise<RetrievedChunk[]> => {
-  const { data, error } = await supabase.rpc("match_documents_fts", {
+  const { data, error } = await getSupabase().rpc("match_documents_fts", {
     query_text: query,
     match_count: limit,
     p_user_id: userId ?? null,
@@ -253,7 +252,7 @@ export const seedSampleDocument = async (userId: string) => {
     metadata: { source: SAMPLE_DOCUMENT.source, chunkIndex },
     embedding: chunk.embedding,
   }));
-  const { error } = await supabase
+  const { error } = await getSupabase()
     .from("documents")
     .upsert(rows, { onConflict: "id" });
   if (error) throw error;
