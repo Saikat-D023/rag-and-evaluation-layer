@@ -41,6 +41,24 @@ Add a row when a feature ships, and delete the row when the feature is removed.
 | BYOK key used | with the bogus `sk-test` saved, run the chat command | fails with an OpenAI auth error (proves the user key overrides the env key). Reset with a real key or `""` afterwards |
 | BYOK invalid input | POST `{"apiKey":123}` | 400, `Invalid API Key format` |
 
+## Guest mode
+
+Needs "Allow anonymous sign-ins" on in Supabase (Authentication → Sign In / Providers). Use a separate jar: `rm -f /tmp/gjar`.
+
+| Feature | How to exercise it | Expected |
+|---|---|---|
+| Start guest | `curl -s -c /tmp/gjar -XPOST localhost:3000/api/guest/start` | 200, `{"userId":"...","sampleChunks":7}`, `/tmp/gjar` holds `sb-*-auth-token` cookies |
+| Sample Document seeded | `curl -s -b /tmp/gjar localhost:3000/api/documents` | `[{"source":"What-is-RAG.txt","chunkCount":7}]` |
+| Guest chat answers from the Sample Document | `curl -sN -b /tmp/gjar -XPOST localhost:3000/api/chat -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"Which vector databases are given as examples?"}]}'` | 200. First line `metadata:{...}` has citations with source `What-is-RAG.txt` and `"model"` set to one of the free models in `GUEST_MODELS` (`apps/web/utils/guest.ts`), or `"gpt-4o-mini"` when every free model is rate-limited. Answer names Pinecone, Weaviate, FAISS |
+| Two guests are isolated | start a second guest in `/tmp/gjar2`, list its documents, and chat | each guest sees only its own 7 chunks. Citation ids start with that guest's own user id |
+| Guest can't save a key | `curl -s -b /tmp/gjar -XPOST localhost:3000/api/user/key -H 'content-type: application/json' -d '{"apiKey":"sk-x"}'` | 403 |
+| Guest message limit | send 20 chat messages, then a 21st | the 21st returns 429 `Guest limit reached: 20 messages...` |
+| Guest upload limit | upload 3 small txt files, then a 4th | the 4th returns 429 `Guest limit reached: 3 uploads...` |
+| End guest | `curl -s -b /tmp/gjar -XPOST localhost:3000/api/guest/end`, then `curl -s -b /tmp/gjar localhost:3000/api/documents` | `{"deleted":true}`, then 401. The guest's `auth.users`, `profiles`, `documents` and chat rows are gone |
+| End guest, not a guest | call `/api/guest/end` with a Member's `/tmp/jar` | 403, and the Member is untouched |
+| Daily cron, no secret | `curl -s localhost:3000/api/cron/daily` | 401 |
+| Daily cron sweeps idle guests | with `CRON_SECRET` set: `curl -s -H "authorization: Bearer $CRON_SECRET" localhost:3000/api/cron/daily` | 200, `{"deletedGuests":N}`. Only anonymous users idle for 24 h or more are deleted |
+
 ## UI (browser)
 
 | Feature | How to exercise it | Expected |
@@ -48,6 +66,9 @@ Add a row when a feature ships, and delete the row when the feature is removed.
 | Landing / signup / login pages | open `/`, `/signup`, `/login` | they render with no console errors. Signup redirects to the dashboard, and so does login |
 | Dashboard chat | `/dashboard`: upload a file, ask about it | the document appears in the list, the answer streams in, and citations show the source file |
 | History reload | refresh the dashboard, pick the earlier session | the earlier messages are restored |
+| Guest entry points | signed out: `/` hero "Try as guest", `/login` "Continue as guest", and the dashboard's sign-in prompt "Continue as Guest" | each lands on `/dashboard` as a guest, with `What-is-RAG.txt` in Documents and "GUEST" in the header. No API-key prompt on chat or upload |
+| Guest sign out | as a guest, click Sign Out | returns to `/`. Starting a new guest gives a fresh Workspace (old chats gone) |
+| Landing page sections | open `/` | no Pricing section or nav/footer link, no "Powering 2,000+ ecosystems" strip, no demo GIF. Features, How it works and Book Demo remain |
 
 ## Scripts and eval (no server needed, uses `.env`)
 

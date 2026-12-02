@@ -42,3 +42,6 @@ claude.md
 # Local Claude Code setup
 .claude/
 claude-prod-template/
+
+# Eval judge cache
+.cache/

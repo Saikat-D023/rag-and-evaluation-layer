@@ -9,6 +9,7 @@ import { createClient } from "@/utils/supabase/server";
 import { db } from "@/db";
 import { profiles } from "@/db/schema";
 import { eq } from "drizzle-orm";
+import { GUEST_LIMITS, guestDocumentUsage } from "@/utils/guest";
 
 export async function POST(req: Request) {
   try {
@@ -24,9 +25,22 @@ export async function POST(req: Request) {
     const formData = await req.formData();
     const file = formData.get("file") as File | null;
 
-    const profileRecord = await db.query.profiles.findFirst({
-      where: eq(profiles.id, user.id),
-    });
+    const isGuest = user.is_anonymous === true;
+    const guestUsage = isGuest ? await guestDocumentUsage(user.id) : null;
+    if (guestUsage && guestUsage.uploads >= GUEST_LIMITS.uploads) {
+      return NextResponse.json(
+        {
+          error: `Guest limit reached: ${GUEST_LIMITS.uploads} uploads. Sign up to add more documents.`,
+        },
+        { status: 429 },
+      );
+    }
+
+    const profileRecord = isGuest
+      ? null
+      : await db.query.profiles.findFirst({
+          where: eq(profiles.id, user.id),
+        });
     const apiKey = profileRecord?.openaiApiKey || null;
 
     if (!apiKey && !process.env.OPENAI_API_KEY) {
@@ -69,6 +83,14 @@ export async function POST(req: Request) {
 
     // Step 1: Chunking
     const chunks = processTextIntoChunks(text, fileName);
+    if (guestUsage && guestUsage.chunks + chunks.length > GUEST_LIMITS.chunks) {
+      return NextResponse.json(
+        {
+          error: `Guest limit reached: this file needs ${chunks.length} chunks and guests get ${GUEST_LIMITS.chunks} in total (${guestUsage.chunks} used). Sign up for more space.`,
+        },
+        { status: 413 },
+      );
+    }
 
     await syncChunksWithEmbeddings(chunks, user.id, apiKey || undefined);
 

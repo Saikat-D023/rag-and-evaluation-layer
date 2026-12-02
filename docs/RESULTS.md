@@ -16,3 +16,54 @@ Measured with `pnpm security-probe`: it calls the Supabase REST API with the app
 | Supabase Security Advisor | 7 errors, 7 warnings | 0 errors, 2 warnings (`vector` in `public`, leaked-password protection; both scheduled) |
 
 What changed: the browser key had been set to the service-role key, so it was rotated to new publishable/secret keys and the legacy keys were disabled. Migration `0001_lockdown_public_access` enabled RLS on every table, revoked public `EXECUTE` on `match_documents` and `handle_new_user`, and pinned their `search_path`.
+
+## 2. Landing page (live site)
+
+Measured with Lighthouse 12, mobile preset, performance only, median of 3 runs:
+`npx -y lighthouse@12 https://rag-and-evaluation-layer-web.vercel.app/ --only-categories=performance --output=json --chrome-flags="--headless=new"`
+
+| Metric | Before (2026-12-01, with demo GIF) | After |
+|---|---|---|
+| Total page weight | 10.2 MB (`demo.gif` alone is 9.84 MB, 96%) | _pending_ |
+| Performance score | 86 (runs: 76, 86, 89) | _pending_ |
+| Largest Contentful Paint | 3.5 s | _pending_ |
+| First Contentful Paint | 0.9 s | _pending_ |
+| Total Blocking Time | 247 ms | _pending_ |
+| Speed Index | 2.5 s | _pending_ |
+
+The LCP element is the hero paragraph, not the GIF, so removing the GIF should cut page weight sharply, but LCP may barely move.
+
+## 3. Answer quality (eval)
+
+Measured with `scripts/run-eval.ts` against the running web app (`/api/chat`, the same path users hit): 33 cases on the Sample Document (20 single-chunk, 5 multi-chunk, 5 out-of-scope, 3 follow-ups), judged by `nvidia/nemotron-3-ultra-550b-a55b:free` via OpenRouter. Full report per run in `docs/evals/`.
+
+| Metric | Before (2026-12-01, `docs/evals/baseline.md`) | After |
+|---|---|---|
+| Faithfulness (every claim supported by retrieved chunks) | 60.6% (20/33) | _pending_ |
+| Refusal on out-of-scope questions | 0% (0/5) | _pending_ |
+| Correctness (answerable questions) | 92.9% (26/28) | _pending_ |
+| False refusals (answerable questions) | 0% (0/28) | _pending_ |
+| Retrieval hit (answerable) | 96.4% (27/28) | _pending_ |
+| Retrieval complete (multi-chunk) | 40.0% (2/5) | _pending_ |
+| Time to first token p50 / p95 | 4.4 s / 6.2 s | _pending_ |
+| Full answer p50 / p95 | 6.5 s / 9.4 s | _pending_ |
+
+Cost per answer is not in the baseline: the current chat route does not request token usage from OpenAI. It is added with the grounded-answer change.
+
+## 4. Database at scale
+
+Measured with `scripts/bench/db-bench.ts` on a local copy of the production schema (Postgres 17.6 + pgvector 0.8.0, rebuilt from the migrations): 50,000 real `text-embedding-3-small` chunks from Project Gutenberg books across 100 Workspaces of Zipf-distributed size (96 to 9,689 chunks). Queries are 500 held-out chunks from each Workspace's own text. Times are server-side `EXPLAIN ANALYZE`; recall is against an exact search. Reproduce: `prepare`, `load`, then `run <label>` (see `docs/benchmarks/`).
+
+| Metric | Before (2026-12-01, `docs/benchmarks/db-before.md`) | After |
+|---|---|---|
+| Search p50, small Workspaces (~100 chunks) | 11.7 ms | _pending_ |
+| Search p50, medium Workspaces (~200 chunks) | 14.8 ms | _pending_ |
+| Search p50, large Workspaces (1.9k-9.7k chunks) | 1.3 ms | _pending_ |
+| Search p95, all | 16.9 ms | _pending_ |
+| Recall@3 vs exact search, all | 100% | _pending_ |
+| Document list query p50 (small / large Workspace) | 7.2 ms / 11.2 ms | _pending_ |
+| Storage count query p50 (small / large Workspace) | 8.4 ms / 8.8 ms | _pending_ |
+| Delete a Workspace (cascade) p50 | 11.6 ms | _pending_ |
+| Live production search round trip p50 / p95 (`docs/benchmarks/db-live.md`) | 226 ms / 399 ms | _pending_ |
+
+Small and medium Workspaces scan the whole table because nothing indexes `user_id`.

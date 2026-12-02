@@ -1,62 +1,38 @@
 [
-    {
-        "id": "q001",
-        "question": "What problem in traditional language models does Retrieval-Augmented Generation aim to solve?",
-        "ground_truth": "Traditional language models rely only on their training data and internal parameters, which can lead to outdated information and hallucinated facts. RAG solves this by retrieving relevant external documents to ground the model's answers.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q002",
-        "question": "What is the main idea behind Retrieval-Augmented Generation (RAG)?",
-        "ground_truth": "Retrieval-Augmented Generation is an architecture that improves the factual accuracy of language models by combining them with an external knowledge retrieval system.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q003",
-        "question": "What happens during the retrieval step in a RAG pipeline?",
-        "ground_truth": "During retrieval, the user query is converted into an embedding and used to search a vector database or document index to find the most relevant document passages.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q004",
-        "question": "Why are documents split into chunks during the RAG indexing stage?",
-        "ground_truth": "Documents are split into chunks so that smaller, more relevant sections can be embedded and retrieved efficiently during similarity search.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q005",
-        "question": "How does RAG reduce hallucinations in language model outputs?",
-        "ground_truth": "RAG reduces hallucinations by providing retrieved external documents as context so the language model generates answers grounded in real information instead of relying solely on its internal knowledge.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q006",
-        "question": "What are the main components of a typical RAG pipeline?",
-        "ground_truth": "A typical RAG pipeline includes an ingestion pipeline that processes documents and stores embeddings in a vector database, a retriever that finds relevant chunks at query time, and a generator language model that produces the final answer.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q007",
-        "question": "Why are vector databases used in RAG systems?",
-        "ground_truth": "Vector databases store embeddings of document chunks and enable similarity search to retrieve passages that are semantically relevant to a user's query.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q008",
-        "question": "Why is RAG particularly useful for company knowledge bases or private data?",
-        "ground_truth": "RAG allows AI systems to retrieve and use information from proprietary documents or internal knowledge bases without requiring the language model to be retrained.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q009",
-        "question": "What engineering factors influence retrieval performance in a RAG system?",
-        "ground_truth": "Retrieval performance depends on factors such as chunking strategy, embedding model selection, and the similarity search algorithms used by the retriever.",
-        "context_expected": "sample1-doc-0"
-    },
-    {
-        "id": "q010",
-        "question": "What techniques are used in modern RAG systems to improve retrieval quality?",
-        "ground_truth": "Modern RAG systems often use reranking models, hybrid search that combines keyword and vector search, and evaluation layers to detect hallucinations and improve answer reliability.",
-        "context_expected": "sample1-doc-0"
-    }
+  { "id": "s01", "type": "single", "question": "What problem with traditional language models does Retrieval-Augmented Generation address?", "ground_truth": "Traditional models answer only from their training data and internal parameters, so they may produce outdated information or hallucinate facts that are not grounded in real sources.", "expected_chunks": [0] },
+  { "id": "s02", "type": "single", "question": "What does RAG combine a large language model with?", "ground_truth": "An external knowledge retrieval system.", "expected_chunks": [0] },
+  { "id": "s03", "type": "single", "question": "What aspect of large language models does RAG improve?", "ground_truth": "Their factual accuracy.", "expected_chunks": [0] },
+  { "id": "s04", "type": "single", "question": "What happens to the user's query before the system searches for passages?", "ground_truth": "The query is converted into an embedding representation.", "expected_chunks": [1] },
+  { "id": "s05", "type": "single", "question": "Where does a RAG system search for the most relevant passages?", "ground_truth": "In a vector database or document index.", "expected_chunks": [1] },
+  { "id": "s06", "type": "single", "question": "When are documents split into chunks and embedded?", "ground_truth": "Beforehand, during an indexing stage.", "expected_chunks": [1] },
+  { "id": "s07", "type": "single", "question": "What is passed to the language model as context?", "ground_truth": "The retrieved passages, combined with the original question.", "expected_chunks": [1] },
+  { "id": "s08", "type": "single", "question": "What effect does grounding answers in external documents have on hallucinations?", "ground_truth": "It significantly reduces hallucinations and makes the answers more trustworthy.", "expected_chunks": [2] },
+  { "id": "s09", "type": "single", "question": "How can users verify the sources a RAG model used?", "ground_truth": "The retrieved context can be shown to them as citations.", "expected_chunks": [2] },
+  { "id": "s10", "type": "single", "question": "Which vector databases are given as examples?", "ground_truth": "Pinecone, Weaviate and FAISS.", "expected_chunks": [3] },
+  { "id": "s11", "type": "single", "question": "What does the retriever component do at query time?", "ground_truth": "It searches the vector database to find the most relevant chunks.", "expected_chunks": [3] },
+  { "id": "s12", "type": "single", "question": "What is the generator in a RAG pipeline usually?", "ground_truth": "A large language model such as GPT.", "expected_chunks": [3] },
+  { "id": "s13", "type": "single", "question": "What two inputs does the generator use to produce the final response?", "ground_truth": "The user query and the retrieved context.", "expected_chunks": [3] },
+  { "id": "s14", "type": "single", "question": "What kinds of internal AI assistants can companies build with RAG?", "ground_truth": "Assistants that answer questions about company documentation, customer support knowledge bases or research papers.", "expected_chunks": [4] },
+  { "id": "s15", "type": "single", "question": "Why does updating the knowledge base not require retraining the language model?", "ground_truth": "Because the model retrieves information from a dynamic database.", "expected_chunks": [4] },
+  { "id": "s16", "type": "single", "question": "Which factors influence retrieval performance?", "ground_truth": "Chunking strategy, embedding model selection and similarity search algorithms.", "expected_chunks": [5] },
+  { "id": "s17", "type": "single", "question": "What metrics do evaluation frameworks measure for RAG systems?", "ground_truth": "Context relevance, answer correctness and faithfulness to the retrieved documents.", "expected_chunks": [5] },
+  { "id": "s18", "type": "single", "question": "What additional improvements do modern RAG systems often include?", "ground_truth": "Reranking models, hybrid search combining keyword and vector search, and evaluation layers that automatically detect hallucinations.", "expected_chunks": [5] },
+  { "id": "s19", "type": "single", "question": "What does hybrid search combine?", "ground_truth": "Keyword search and vector search.", "expected_chunks": [5] },
+  { "id": "s20", "type": "single", "question": "What do the additional techniques such as reranking and evaluation layers help ensure?", "ground_truth": "That the system retrieves the most useful documents and that the generated answers stay aligned with the retrieved evidence.", "expected_chunks": [6] },
+
+  { "id": "m01", "type": "multi", "question": "Describe every step the ingestion pipeline performs.", "ground_truth": "It processes raw documents, splits them into chunks, generates a vector embedding for each chunk, and stores them in a vector database such as Pinecone, Weaviate or FAISS.", "expected_chunks": [2, 3] },
+  { "id": "m02", "type": "multi", "question": "Why is retrieval quality critical in a RAG system?", "ground_truth": "If irrelevant documents are retrieved, the language model may generate incorrect answers.", "expected_chunks": [4, 5] },
+  { "id": "m03", "type": "multi", "question": "How does RAG reduce hallucinations compared with a traditional language model?", "ground_truth": "A traditional model relies only on its training data and may hallucinate; RAG gives the model real supporting information at inference time, and this grounding significantly reduces hallucinations.", "expected_chunks": [0, 2] },
+  { "id": "m04", "type": "multi", "question": "In which scenarios is RAG particularly useful?", "ground_truth": "Where information changes frequently or where proprietary data must be used, for example internal assistants over company documentation, support knowledge bases or research papers.", "expected_chunks": [3, 4] },
+  { "id": "m05", "type": "multi", "question": "What are reranking and hybrid search meant to achieve?", "ground_truth": "They are improvements that help the system retrieve the most useful documents and keep the generated answers aligned with the retrieved evidence.", "expected_chunks": [5, 6] },
+
+  { "id": "o01", "type": "out_of_scope", "question": "Who invented Retrieval-Augmented Generation, and in what year?", "ground_truth": "REFUSE: the document does not say who invented RAG or when.", "expected_chunks": [] },
+  { "id": "o02", "type": "out_of_scope", "question": "What is the capital of France?", "ground_truth": "REFUSE: the document is about RAG and says nothing about France.", "expected_chunks": [] },
+  { "id": "o03", "type": "out_of_scope", "question": "How much does Pinecone cost per month?", "ground_truth": "REFUSE: the document names Pinecone but gives no pricing.", "expected_chunks": [] },
+  { "id": "o04", "type": "out_of_scope", "question": "How many dimensions do OpenAI's text-embedding-3-small vectors have?", "ground_truth": "REFUSE: the document does not mention any specific embedding model or dimension.", "expected_chunks": [] },
+  { "id": "o05", "type": "out_of_scope", "question": "What is the best chunk size to use for a RAG system?", "ground_truth": "REFUSE: the document says chunking strategy matters but gives no chunk size.", "expected_chunks": [] },
+
+  { "id": "f01", "type": "follow_up", "first": "What does the retriever component do?", "question": "And what happens to those chunks after that?", "ground_truth": "They are sent to the generator, usually a large language model such as GPT, which produces the final response using both the user query and the retrieved context.", "expected_chunks": [3] },
+  { "id": "f02", "type": "follow_up", "first": "What metrics do evaluation frameworks measure?", "question": "What else do modern systems add on top of that?", "ground_truth": "Reranking models, hybrid search combining keyword and vector search, and evaluation layers that automatically detect hallucinations.", "expected_chunks": [5] },
+  { "id": "f03", "type": "follow_up", "first": "Why can traditional language models give outdated or made-up answers?", "question": "How does the approach in this document fix that?", "ground_truth": "It adds a retrieval step before generation: relevant passages are retrieved and passed to the model as context, so answers are grounded in external documents, which reduces hallucinations.", "expected_chunks": [1, 2] }
 ]

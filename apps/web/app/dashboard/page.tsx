@@ -11,7 +11,10 @@ export default async function DashboardPage() {
 
   return (
     <main className="h-screen w-full bg-[#F2F4EC] overflow-hidden text-black font-sans">
-      <ChatClient userEmail={user?.email || null} />
+      <ChatClient
+        userEmail={user?.email || null}
+        isGuest={user?.is_anonymous === true}
+      />
     </main>
   );
 }

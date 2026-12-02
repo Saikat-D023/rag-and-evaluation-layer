@@ -19,12 +19,6 @@ A scalable **Retrieval-Augmented Generation (RAG)** system built as a Turborepo 
 
 **🌐 Live Application:** [https://rag-and-evaluation-layer-web.vercel.app/](https://rag-and-evaluation-layer-web.vercel.app/)
 
-### Live Chat Demo
-![Demo GIF](apps/web/public/demo.gif)
-
-### Video Walkthrough
-![Another Demo GIF](apps/web/public/demo2.gif)
-
 ---
 
 ## 🗂️ Project Structure

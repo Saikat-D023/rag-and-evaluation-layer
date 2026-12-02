@@ -39,6 +39,12 @@ export async function POST(req: Request) {
     if (!user) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
+    if (user.is_anonymous) {
+      return NextResponse.json(
+        { error: "Guests can't save an API key. Sign up to use your own key." },
+        { status: 403 },
+      );
+    }
 
     const body = await req.json();
     const { apiKey } = body;
