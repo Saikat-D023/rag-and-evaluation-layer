@@ -98,3 +98,9 @@ This follows the FreshStack method. Each answerable reference answer was split o
 | Retrieve + answer p50 / p95 | 2.9 s / 6.0 s | 2.6 s / 6.3 s |
 
 How to read this: hybrid-RRF is slightly ahead on ranking (alpha-nDCG +0.018, Coverage@5 +0.018), but the gaps are one or two questions out of 28 (m03, m04). The distractors are fiction and a medical record, far from the RAG topic, so both retrievers find the relevant chunks almost every time. Separating the two configs would take topically close distractors. Answer nugget recall is saturated: gpt-4o-mini's long answers state every nugget, sometimes from general knowledge (m03 under vector covers 0.50 of the nuggets at @5 but 1.00 in the answer), and the faithfulness column catches that. Faithfulness and out-of-scope refusal are the real weak spots, and both come from the answer prompt, not retrieval.
+
+### Step 5: judge audit (`step5-judge-audit`, 2026-12-02)
+
+Every eval run now writes `docs/evals/<label>-judge-audit.md`: 15 judge decisions, sampled with a fixed seed and stratified so the sample is informative. That is 5 chunk-nugget pairs judged supported, 5 judged unsupported from `sample1.txt` chunks (near misses), and 3 + 2 answer verdicts judged faithful and unfaithful. Each has a blank y/n line for hand-checking. Agreement: _pending hand check of `docs/evals/step5-judge-audit-judge-audit.md`_.
+
+Retrieval numbers for this run match step 4 exactly, because the support labels are cached. Faithfulness for `vector` went from 78.1% to 68.8% across two runs of identical code, because gpt-4o-mini's answers vary even at temperature 0. Treat faithfulness and correctness differences under about 3 cases (~10 points) as noise.

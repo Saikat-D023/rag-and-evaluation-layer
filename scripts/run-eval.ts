@@ -35,6 +35,7 @@ const RETRIEVE_K = 10;
 const ANSWER_K = 3;
 const ALPHA = 0.5;
 const CONCURRENCY = 4;
+const AUDIT_SEED = "audit-v1";
 const CACHE_PATH = path.join(ROOT, ".cache", "eval", "judge-cache.json");
 
 const CONFIGS = {
@@ -79,6 +80,14 @@ type Row = {
   answerNuggetRecall: number | null;
   verdict: Verdict | null;
   totalMs: number;
+};
+type AnswerDecision = {
+  caseId: string;
+  config: ConfigName;
+  question: string;
+  context: string[];
+  answer: string;
+  verdict: Verdict;
 };
 type SupportDecision = {
   caseId: string;
@@ -391,6 +400,7 @@ async function evaluateCase(c: Case, userId: string) {
     : [];
 
   const rows = {} as Record<ConfigName, Row>;
+  const answerDecisions: AnswerDecision[] = [];
   for (const name of CONFIG_NAMES) {
     const history: ChatHistoryMessage[] = [];
     if (c.first) {
@@ -417,6 +427,15 @@ async function evaluateCase(c: Case, userId: string) {
       answer,
       context.map((x) => x.content),
     );
+    if (verdict)
+      answerDecisions.push({
+        caseId: c.id,
+        config: name,
+        question: c.question,
+        context: context.map((x) => x.content),
+        answer,
+        verdict,
+      });
     rows[name] = {
       id: c.id,
       type: c.type,
@@ -445,7 +464,7 @@ async function evaluateCase(c: Case, userId: string) {
   console.log(
     `${c.id} ${CONFIG_NAMES.map((n) => `${n}: cov@5=${rows[n].retrieval?.coverage5.toFixed(2) ?? "-"} ans=${rows[n].answerNuggetRecall?.toFixed(2) ?? "-"} faithful=${rows[n].verdict?.faithful ?? "?"}`).join(" | ")}`,
   );
-  return { rows, decisions };
+  return { rows, decisions, answerDecisions };
 }
 
 const mean = (xs: (number | null | undefined)[]) => {
@@ -498,6 +517,94 @@ function summarize(rows: Row[]) {
 }
 type Metrics = ReturnType<typeof summarize>;
 
+function seededRandom(seed: string) {
+  let h = createHash("sha256").update(seed).digest().readUInt32LE(0);
+  return () => {
+    h = (h + 0x6d2b79f5) >>> 0;
+    let t = h;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function sample<T>(xs: T[], n: number, rand: () => number): T[] {
+  const copy = [...xs];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1));
+    [copy[i], copy[j]] = [copy[j]!, copy[i]!];
+  }
+  return copy.slice(0, n);
+}
+
+function judgeAudit(
+  support: SupportDecision[],
+  answers: AnswerDecision[],
+): string {
+  const rand = seededRandom(`${LABEL}:${AUDIT_SEED}`);
+  const supported = sample(
+    support.filter((d) => d.supported),
+    5,
+    rand,
+  );
+  const nearMisses = sample(
+    support.filter(
+      (d) => !d.supported && d.chunkId.includes(`:${SAMPLE_SOURCE}-`),
+    ),
+    5,
+    rand,
+  );
+  const verdicts = [
+    ...sample(
+      answers.filter((d) => d.verdict.faithful),
+      3,
+      rand,
+    ),
+    ...sample(
+      answers.filter((d) => !d.verdict.faithful),
+      2,
+      rand,
+    ),
+  ];
+  const quote = (t: string) => t.replace(/\s+/g, " ").trim();
+  let n = 0;
+  const supportBlock = (d: SupportDecision) =>
+    [
+      `### ${++n}. Support: ${d.caseId}, judge says ${d.supported ? "SUPPORTED" : "NOT SUPPORTED"}`,
+      "",
+      `- Question: ${d.question}`,
+      `- Nugget: ${d.nugget}`,
+      `- Chunk \`${d.chunkId.split(":").pop()}\`: ${quote(d.chunk)}`,
+      "- Agree? (y/n):",
+      "",
+    ].join("\n");
+  const answerBlock = (d: AnswerDecision) =>
+    [
+      `### ${++n}. Answer: ${d.caseId} (${d.config}), judge says faithful=${d.verdict.faithful}, correct=${d.verdict.correct}, refused=${d.verdict.refused}`,
+      "",
+      `- Question: ${d.question}`,
+      ...d.context.map((c, i) => `- Context [${i + 1}]: ${quote(c)}`),
+      `- Answer: ${quote(d.answer)}`,
+      `- Judge reason: ${d.verdict.reason}`,
+      "- Agree with faithful? (y/n):",
+      "- Agree with correct? (y/n):",
+      "",
+    ].join("\n");
+  return [
+    `# Judge audit: ${LABEL}`,
+    "",
+    `15 judge decisions from this run, sampled with seed \`${LABEL}:${AUDIT_SEED}\` so the same run gives the same sample. A plain random draw would be almost all "a Gutenberg passage does not support a RAG fact", which says nothing about agreement. So the sample is stratified: 5 chunk-nugget pairs the judge marked supported, 5 it marked not supported where the chunk is from \`${SAMPLE_SOURCE}\` (near misses), and 5 answer verdicts (3 judged faithful, 2 judged unfaithful). Fill in the y/n lines; agreement = y / 15.`,
+    "",
+    "## Chunk supports nugget",
+    "",
+    ...supported.map(supportBlock),
+    ...nearMisses.map(supportBlock),
+    "## Answer verdicts",
+    "",
+    ...verdicts.map(answerBlock),
+  ].join("\n");
+}
+
 async function main() {
   if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is not set");
   const cases = JSON.parse(
@@ -529,6 +636,7 @@ async function main() {
     CONFIG_NAMES.map((n) => [n, summarize(rowsBy[n])]),
   ) as Record<ConfigName, Metrics>;
   const decisions = results.flatMap((r) => r.decisions);
+  const answerDecisions = results.flatMap((r) => r.answerDecisions);
 
   const line = (label: string, f: (m: Metrics) => string) =>
     `| ${label} | ${CONFIG_NAMES.map((n) => f(metricsBy[n])).join(" | ")} |`;
@@ -581,6 +689,10 @@ async function main() {
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, `${LABEL}.md`), report);
   fs.writeFileSync(path.join(outDir, "latest.md"), report);
+  fs.writeFileSync(
+    path.join(outDir, `${LABEL}-judge-audit.md`),
+    judgeAudit(decisions, answerDecisions),
+  );
 
   for (const name of CONFIG_NAMES) {
     const { error } = await supabase.from("evaluation_runs").insert({
