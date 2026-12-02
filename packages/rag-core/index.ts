@@ -114,29 +114,36 @@ export const retrieveRelevantChunks = async (
   return data;
 };
 
+export type ChatHistoryMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
+
 export const generateAnswer = async (
   query: string,
-  userId?: string,
+  chunks: { content: string }[],
   apiKey?: string,
+  history: ChatHistoryMessage[] = [],
 ) => {
-  const contextChunks = await retrieveRelevantChunks(query, 2, userId, apiKey);
-  if (!contextChunks || contextChunks.length === 0) {
+  if (chunks.length === 0) {
     return "I'm sorry, I couldn't find any relevant information in the database.";
   }
-  const contextText = contextChunks.map((c: any) => c.content).join("\n\n");
+  const contextText = chunks.map((c) => c.content).join("\n\n");
   const openai = new OpenAI({ apiKey: apiKey || process.env.OPENAI_API_KEY });
   const response = await openai.chat.completions.create({
     model: "gpt-4o-mini",
+    temperature: 0,
     messages: [
       {
         role: "system",
-        content: `You are a helpful assistant. Use the provided context to answer the user's question. 
+        content: `You are a helpful assistant. Use the provided context to answer the user's question.
                 Context:\n${contextText}`,
       },
+      ...history,
       { role: "user", content: query },
     ],
   });
-  return response.choices[0]?.message?.content;
+  return response.choices[0]?.message?.content ?? "";
 };
 
 export const retrieveHybrid = async (

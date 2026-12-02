@@ -67,3 +67,11 @@ Measured with `scripts/bench/db-bench.ts` on a local copy of the production sche
 | Live production search round trip p50 / p95 (`docs/benchmarks/db-live.md`) | 226 ms / 399 ms | _pending_ |
 
 Small and medium Workspaces scan the whole table because nothing indexes `user_id`.
+
+## 5. Retrieval and answer quality (in-process pipeline)
+
+Measured with `pnpm evaluate` (label via `EVAL_LABEL`), which runs `scripts/run-eval.ts` in-process: retrieve once, call `generateAnswer` on those chunks, and judge the answer against the same chunks. The same 33 cases on `sample1.txt` are used. Judge: `gpt-4o`, temperature 0. These numbers are not comparable with section 3: that section went through `/api/chat` and was graded by a different judge. Run-to-run noise is about ±1 case (two identical step-1 runs gave correctness 75.0% and 78.6%). Each run is saved in `docs/evals/<label>.md` and as an `evaluation_runs` row.
+
+| Step | Retrieval hit | Retrieval complete (multi) | Correctness | Faithfulness | Out-of-scope refusal | False refusal | Retrieve + answer p50 / p95 |
+|---|---|---|---|---|---|---|---|
+| 1. Answer and judge share one retrieval (`step1-same-chunks`, 2026-12-02) | 96.4% (27/28) | 40.0% (2/5) | 78.6% (22/28) | 68.8% (22/32) | 20.0% (1/5) | 0.0% (0/28) | 2.7 s / 5.2 s |

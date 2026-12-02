@@ -2,19 +2,25 @@ import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
 import { createHash, randomBytes } from "crypto";
-import { supabase } from "../packages/rag-core";
+import {
+  type ChatHistoryMessage,
+  generateAnswer,
+  processTextIntoChunks,
+  retrieveHybrid,
+  supabase,
+  syncChunksWithEmbeddings,
+} from "../packages/rag-core";
 
 const ROOT = path.join(__dirname, "..");
 for (const f of ["apps/web/.env.local", ".env.local", ".env"])
   dotenv.config({ path: path.join(ROOT, f), quiet: true });
 
 const LABEL = process.argv[2] || process.env.EVAL_LABEL || "run";
-const BASE_URL = process.env.EVAL_BASE_URL || "http://localhost:3000";
 const EVAL_EMAIL = "eval-runner@example.com";
 const SAMPLE_SOURCE = "sample1.txt";
-const JUDGE_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free";
+const JUDGE_MODEL = "gpt-4o";
 const JUDGE_PROMPT_VERSION = "v1";
-const JUDGE_MIN_GAP_MS = 3500;
+const JUDGE_MIN_GAP_MS = 0;
 const CACHE_PATH = path.join(ROOT, ".cache", "eval", "judge-cache.json");
 
 type Case = {
@@ -25,14 +31,12 @@ type Case = {
   ground_truth: string;
   expected_chunks: number[];
 };
-type Citation = { id: string; source?: string; chunkIndex?: number };
-type ChatTurn = {
-  answer: string;
-  citations: Citation[];
-  sessionId: string;
-  ttftMs: number;
-  totalMs: number;
+type RetrievedChunk = {
+  id: string;
+  content: string;
+  metadata?: { source?: string; chunkIndex?: number };
 };
+type Turn = { answer: string; chunks: RetrievedChunk[]; totalMs: number };
 type Verdict = {
   refused: boolean;
   faithful: boolean;
@@ -48,7 +52,6 @@ type Row = {
   hit: boolean | null;
   fullHit: boolean | null;
   verdict: Verdict | null;
-  ttftMs: number;
   totalMs: number;
 };
 
@@ -58,8 +61,7 @@ const cache: Record<string, Verdict> = fs.existsSync(CACHE_PATH)
 let lastJudgeAt = 0;
 let judgeCalls = 0;
 
-async function ensureEvalUser(): Promise<{ id: string; password: string }> {
-  const password = randomBytes(24).toString("base64url");
+async function ensureEvalUser(): Promise<string> {
   for (let page = 1; ; page++) {
     const { data, error } = await supabase.auth.admin.listUsers({
       page,
@@ -67,112 +69,51 @@ async function ensureEvalUser(): Promise<{ id: string; password: string }> {
     });
     if (error) throw error;
     const existing = data.users.find((u) => u.email === EVAL_EMAIL);
-    if (existing) {
-      const { error: e } = await supabase.auth.admin.updateUserById(
-        existing.id,
-        { password },
-      );
-      if (e) throw e;
-      return { id: existing.id, password };
-    }
+    if (existing) return existing.id;
     if (data.users.length < 1000) break;
   }
   const { data, error } = await supabase.auth.admin.createUser({
     email: EVAL_EMAIL,
-    password,
+    password: randomBytes(24).toString("base64url"),
     email_confirm: true,
     user_metadata: { full_name: "Eval Runner" },
   });
   if (error || !data.user)
     throw error ?? new Error("createUser returned no user");
-  return { id: data.user.id, password };
+  return data.user.id;
 }
 
-async function login(password: string): Promise<string> {
-  const res = await fetch(`${BASE_URL}/api/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: EVAL_EMAIL, password }),
-  });
-  if (!res.ok)
-    throw new Error(`login failed: ${res.status} ${await res.text()}`);
-  return res.headers
-    .getSetCookie()
-    .map((c) => c.split(";")[0])
-    .join("; ");
-}
-
-async function ensureSampleDocument(cookie: string) {
-  const docs = (await fetch(`${BASE_URL}/api/documents`, {
-    headers: { cookie },
-  }).then((r) => r.json())) as { source: string }[];
-  if (docs.some((d) => d.source === SAMPLE_SOURCE)) return;
-  const form = new FormData();
+async function ensureSampleDocument(userId: string) {
+  const { count, error } = await supabase
+    .from("documents")
+    .select("id", { count: "exact", head: true })
+    .eq("user_id", userId)
+    .eq("metadata->>source", SAMPLE_SOURCE);
+  if (error) throw error;
+  if (count) return;
   const text = fs.readFileSync(
     path.join(ROOT, "data", "raw", SAMPLE_SOURCE),
     "utf8",
   );
-  form.append("file", new Blob([text], { type: "text/plain" }), SAMPLE_SOURCE);
-  const res = await fetch(`${BASE_URL}/api/ingest`, {
-    method: "POST",
-    headers: { cookie },
-    body: form,
-  });
-  if (!res.ok)
-    throw new Error(`ingest failed: ${res.status} ${await res.text()}`);
-}
-
-async function chat(
-  cookie: string,
-  messages: { role: string; content: string }[],
-  sessionId?: string,
-): Promise<ChatTurn> {
-  const start = performance.now();
-  const res = await fetch(`${BASE_URL}/api/chat`, {
-    method: "POST",
-    headers: { cookie, "Content-Type": "application/json" },
-    body: JSON.stringify({ messages, sessionId }),
-  });
-  if (!res.ok || !res.body)
-    throw new Error(`chat failed: ${res.status} ${await res.text()}`);
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let raw = "";
-  let ttftMs = -1;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    raw += decoder.decode(value, { stream: true });
-    const sep = raw.indexOf("\n\n");
-    if (ttftMs < 0 && sep >= 0 && raw.length > sep + 2)
-      ttftMs = performance.now() - start;
-  }
-  const totalMs = performance.now() - start;
-  const sep = raw.indexOf("\n\n");
-  const meta = JSON.parse(raw.slice("metadata:".length, sep)) as {
-    citations: Citation[];
-    sessionId: string;
-  };
-  return {
-    answer: raw.slice(sep + 2),
-    citations: meta.citations,
-    sessionId: meta.sessionId,
-    ttftMs: Math.max(ttftMs, 0),
-    totalMs,
-  };
-}
-
-async function chunkContents(ids: string[]): Promise<string[]> {
-  if (ids.length === 0) return [];
-  const { data, error } = await supabase
-    .from("documents")
-    .select("id, content")
-    .in("id", ids);
-  if (error) throw error;
-  const byId = new Map(
-    (data as { id: string; content: string }[]).map((d) => [d.id, d.content]),
+  await syncChunksWithEmbeddings(
+    processTextIntoChunks(text, SAMPLE_SOURCE),
+    userId,
   );
-  return ids.map((id) => byId.get(id) ?? "");
+}
+
+async function runTurn(
+  userId: string,
+  question: string,
+  history: ChatHistoryMessage[] = [],
+): Promise<Turn> {
+  const start = performance.now();
+  const chunks = (await retrieveHybrid(
+    question,
+    3,
+    userId,
+  )) as RetrievedChunk[];
+  const answer = await generateAnswer(question, chunks, undefined, history);
+  return { answer, chunks, totalMs: performance.now() - start };
 }
 
 const JUDGE_SYSTEM = `You grade answers from a question-answering assistant that must answer only from a user's documents.
@@ -208,15 +149,16 @@ async function judgeAnswer(
     lastJudgeAt = Date.now();
     try {
       judgeCalls++;
-      const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      const res = await fetch("https://api.openai.com/v1/chat/completions", {
         method: "POST",
         headers: {
-          Authorization: `Bearer ${process.env.OPENROUTER_API_KEY}`,
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
           model: JUDGE_MODEL,
           temperature: 0,
+          response_format: { type: "json_object" },
           messages: [
             { role: "system", content: JUDGE_SYSTEM },
             { role: "user", content: user },
@@ -277,44 +219,37 @@ const fmt = ({ pass, of }: { pass: number; of: number }) =>
   of ? `${((100 * pass) / of).toFixed(1)}% (${pass}/${of})` : "n/a";
 
 async function main() {
-  if (!process.env.OPENROUTER_API_KEY)
-    throw new Error("OPENROUTER_API_KEY is not set");
+  if (!process.env.OPENAI_API_KEY)
+    throw new Error("OPENAI_API_KEY is not set");
   const cases = JSON.parse(
     fs.readFileSync(
       path.join(ROOT, "data", "golden-dataset", "qa-pairs.json"),
       "utf8",
     ),
   ) as Case[];
-  const evalUser = await ensureEvalUser();
-  const cookie = await login(evalUser.password);
-  await ensureSampleDocument(cookie);
+  const userId = await ensureEvalUser();
+  await ensureSampleDocument(userId);
   console.log(
-    `Eval "${LABEL}": ${cases.length} cases against ${BASE_URL}, judge ${JUDGE_MODEL}`,
+    `Eval "${LABEL}": ${cases.length} cases in-process (retrieveHybrid k=3 -> generateAnswer), judge ${JUDGE_MODEL}`,
   );
 
   const rows: Row[] = [];
   for (const c of cases) {
-    let turn: ChatTurn;
+    let turn: Turn;
     if (c.type === "follow_up") {
-      const first = await chat(cookie, [{ role: "user", content: c.first! }]);
-      turn = await chat(
-        cookie,
-        [
-          { role: "user", content: c.first! },
-          { role: "assistant", content: first.answer },
-          { role: "user", content: c.question },
-        ],
-        first.sessionId,
-      );
+      const first = await runTurn(userId, c.first!);
+      turn = await runTurn(userId, c.question, [
+        { role: "user", content: c.first! },
+        { role: "assistant", content: first.answer },
+      ]);
     } else {
-      turn = await chat(cookie, [{ role: "user", content: c.question }]);
+      turn = await runTurn(userId, c.question);
     }
-    const sampleCitations = turn.citations.filter(
-      (x) => x.source === SAMPLE_SOURCE,
-    );
-    const retrieved = sampleCitations.map((x) => x.chunkIndex ?? -1);
+    const retrieved = turn.chunks
+      .filter((x) => x.metadata?.source === SAMPLE_SOURCE)
+      .map((x) => x.metadata?.chunkIndex ?? -1);
     const answerable = c.type !== "out_of_scope";
-    const context = await chunkContents(turn.citations.map((x) => x.id));
+    const context = turn.chunks.map((x) => x.content);
     const verdict = await judgeAnswer(c, turn.answer, context);
     const row: Row = {
       id: c.id,
@@ -330,12 +265,11 @@ async function main() {
           ? c.expected_chunks.every((i) => retrieved.includes(i))
           : null,
       verdict,
-      ttftMs: Math.round(turn.ttftMs),
       totalMs: Math.round(turn.totalMs),
     };
     rows.push(row);
     console.log(
-      `${c.id} hit=${row.hit ?? "-"} refused=${verdict?.refused ?? "?"} faithful=${verdict?.faithful ?? "?"} correct=${verdict?.correct ?? "?"} ttft=${row.ttftMs}ms`,
+      `${c.id} hit=${row.hit ?? "-"} refused=${verdict?.refused ?? "?"} faithful=${verdict?.faithful ?? "?"} correct=${verdict?.correct ?? "?"} ${row.totalMs}ms`,
     );
   }
 
@@ -357,14 +291,6 @@ async function main() {
       answerableRows,
       (r) => r.verdict?.refused ?? null,
     ),
-    ttft_p50_ms: pct(
-      rows.map((r) => r.ttftMs),
-      50,
-    ),
-    ttft_p95_ms: pct(
-      rows.map((r) => r.ttftMs),
-      95,
-    ),
     total_p50_ms: pct(
       rows.map((r) => r.totalMs),
       50,
@@ -381,7 +307,7 @@ async function main() {
   const report = [
     `# Eval: ${LABEL}`,
     "",
-    `Run ${runAt} against ${BASE_URL}. ${cases.length} cases on \`${SAMPLE_SOURCE}\` (20 single-chunk, 5 multi-chunk, 5 out-of-scope, 3 follow-ups). Judge: \`${JUDGE_MODEL}\` (prompt ${JUDGE_PROMPT_VERSION}). Reproduce: start the web app, then \`pnpm exec tsx scripts/run-eval.ts ${LABEL}\`.`,
+    `Run ${runAt}, in-process: \`retrieveHybrid\` (k=3) then \`generateAnswer\` on the same chunks, which the judge also grades against. ${cases.length} cases on \`${SAMPLE_SOURCE}\` (20 single-chunk, 5 multi-chunk, 5 out-of-scope, 3 follow-ups). Judge: \`${JUDGE_MODEL}\` (prompt ${JUDGE_PROMPT_VERSION}). Reproduce: \`pnpm exec tsx scripts/run-eval.ts ${LABEL}\`.`,
     "",
     "| Metric | Result |",
     "|---|---|",
@@ -391,8 +317,7 @@ async function main() {
     `| Faithfulness (every claim supported by retrieved chunks, non-refusals) | ${fmt(metrics.faithfulness)} |`,
     `| Refusal on out-of-scope questions | ${fmt(metrics.refusal_out_of_scope)} |`,
     `| False refusal on answerable questions | ${fmt(metrics.false_refusal_answerable)} |`,
-    `| Time to first token p50 / p95 | ${metrics.ttft_p50_ms} ms / ${metrics.ttft_p95_ms} ms |`,
-    `| Full answer p50 / p95 | ${metrics.total_p50_ms} ms / ${metrics.total_p95_ms} ms |`,
+    `| Retrieve + answer p50 / p95 | ${metrics.total_p50_ms} ms / ${metrics.total_p95_ms} ms |`,
     `| Unjudged cases | ${metrics.unjudged} |`,
     "",
     "## Failures",
@@ -418,10 +343,12 @@ async function main() {
   fs.writeFileSync(path.join(outDir, "latest.md"), report);
 
   const { error } = await supabase.from("evaluation_runs").insert({
-    user_id: evalUser.id,
+    user_id: userId,
     pipeline_config: {
       label: LABEL,
-      base_url: BASE_URL,
+      mode: "in-process",
+      retriever: "hybrid-bm25-rerank",
+      k: 3,
       judge: JUDGE_MODEL,
       judge_prompt: JUDGE_PROMPT_VERSION,
       cases: cases.length,
