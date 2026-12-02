@@ -346,7 +346,7 @@ async function main() {
     pipeline_config: {
       label: LABEL,
       mode: "in-process",
-      retriever: "hybrid-bm25-rerank",
+      retriever: "hybrid-rrf",
       k: 3,
       judge: JUDGE_MODEL,
       judge_prompt: JUDGE_PROMPT_VERSION,

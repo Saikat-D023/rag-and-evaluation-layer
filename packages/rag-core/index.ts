@@ -1,7 +1,5 @@
-/// <reference path="./wink-bm25-text-search.d.ts" />
 import { ProjectStatus, Chunk } from "@repo/shared-types";
 import { OpenAI } from "openai";
-import bm25 from "wink-bm25-text-search";
 
 // 1. Import the shared client
 import { supabase } from "./supabase";
@@ -196,55 +194,53 @@ export const generateAnswer = async (
   return response.choices[0]?.message?.content ?? "";
 };
 
+export type RetrievedChunk = {
+  id: string;
+  content: string;
+  metadata?: { source?: string; chunkIndex?: number };
+};
+
+export const retrieveKeyword = async (
+  query: string,
+  limit = 3,
+  userId?: string,
+): Promise<RetrievedChunk[]> => {
+  const { data, error } = await supabase.rpc("match_documents_fts", {
+    query_text: query,
+    match_count: limit,
+    p_user_id: userId ?? null,
+  });
+  if (error) throw error;
+  return data ?? [];
+};
+
+const RRF_K = 60;
+const RRF_CANDIDATES = 20;
+
 export const retrieveHybrid = async (
   query: string,
   limit = 3,
   userId?: string,
   apiKey?: string,
-) => {
-  // 1. Get results from Supabase
-  const vectorResults = await retrieveRelevantChunks(query, 10, userId, apiKey);
-
-  if (vectorResults.length < 3) {
-    return vectorResults.slice(0, limit);
-  }
-
-  // 2. Initialize the engine
-  const engine = bm25();
-  engine.defineConfig({ fldWeights: { content: 1 } });
-
-  // 3. IMPORTANT: Define prep tasks (wink-bm25 REQUIRES this to process text)
-  engine.definePrepTasks([
-    (text: string) => text.toLowerCase().split(/\s+/).filter(Boolean),
+): Promise<(RetrievedChunk & { rrfScore: number })[]> => {
+  const depth = Math.max(limit, RRF_CANDIDATES);
+  const [vector, keyword] = await Promise.all([
+    retrieveRelevantChunks(query, depth, userId, apiKey) as Promise<
+      RetrievedChunk[]
+    >,
+    retrieveKeyword(query, depth, userId),
   ]);
-
-  // 4. Add documents with an EXPLICIT unique ID as the second argument
-  vectorResults.forEach((res: any, i: number) => {
-    const doc = { content: res.content || "" };
-    // The second argument 'i' is the key here!
-    console.log(`so the res.content is ${res.content}`);
-    engine.addDoc(doc, i);
-  });
-
-  try {
-    engine.consolidate();
-    const results = engine.search(query);
-
-    if (results.length === 0) {
-      return vectorResults.slice(0, limit);
-    }
-
-    return results
-      .map((item: any) => {
-        // item[0] is the 'i' we passed above
-        const originalDoc = vectorResults[item[0] as number];
-        return { ...originalDoc, bm25Score: item[1] };
-      })
-      .slice(0, limit);
-  } catch (e) {
-    console.error("Hybrid Search Fallback:", e);
-    return vectorResults.slice(0, limit);
+  const fused = new Map<string, RetrievedChunk & { rrfScore: number }>();
+  for (const list of [vector ?? [], keyword]) {
+    list.forEach((chunk, rank) => {
+      const entry = fused.get(chunk.id) ?? { ...chunk, rrfScore: 0 };
+      entry.rrfScore += 1 / (RRF_K + rank + 1);
+      fused.set(chunk.id, entry);
+    });
   }
+  return [...fused.values()]
+    .sort((a, b) => b.rrfScore - a.rrfScore)
+    .slice(0, limit);
 };
 
 export const SAMPLE_DOCUMENT_SOURCE = SAMPLE_DOCUMENT.source;

@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   index,
   pgTable,
@@ -8,6 +9,12 @@ import {
   uuid,
   customType,
 } from 'drizzle-orm/pg-core';
+
+const tsvector = customType<{ data: string }>({
+  dataType() {
+    return 'tsvector';
+  },
+});
 
 const vector = customType<{ data: number[]; driverData: string }>({
   dataType() {
@@ -27,9 +34,13 @@ export const documents = pgTable('documents', {
   content: text('content'),
   metadata: jsonb('metadata'),
   embedding: vector('embedding'),
+  fts: tsvector('fts').generatedAlwaysAs(
+    sql`to_tsvector('english', coalesce(content, ''))`,
+  ),
 }, (table) => ({
   embeddingIndex: index('embeddingIndex')
-    .using('hnsw', table.embedding.op('vector_cosine_ops'))
+    .using('hnsw', table.embedding.op('vector_cosine_ops')),
+  ftsIndex: index('documents_fts_idx').using('gin', table.fts),
 }));
 
 export const evaluationRuns = pgTable('evaluation_runs', {

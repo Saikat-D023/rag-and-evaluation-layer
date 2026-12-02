@@ -78,3 +78,4 @@ Measured with `pnpm evaluate` (label via `EVAL_LABEL`), which runs `scripts/run-
 | 2. Sentence/paragraph chunks, 800-char cap, 1-sentence overlap (`step2-sentence-chunks`, 2026-12-02) | 96.4% (27/28) | 100.0% (5/5)* | 78.6% (22/28) | 77.4% (24/31) | 40.0% (2/5) | 0.0% (0/28) | 2.4 s / 5.8 s |
 
 \* After step 2 the 7 chunks line up with the 7 paragraphs, so `expected_chunks` was relabelled by paragraph. A fact in a paragraph's last sentence also accepts chunk k+1, which carries that sentence as overlap. Four of the five "multi" cases now fall inside a single chunk, so the "complete" column before and after step 2 measures different things.
+| 3. Hybrid = vector + Postgres full-text, fused with RRF k=60 (`step3-hybrid-rrf`, 2026-12-02) | 100.0% (28/28) | 80.0% (4/5) | 82.1% (23/28) | 71.9% (23/32) | 20.0% (1/5) | 0.0% (0/28) | 2.6 s / 6.7 s |
