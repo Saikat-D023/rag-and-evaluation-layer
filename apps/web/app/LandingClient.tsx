@@ -72,14 +72,14 @@ export default function LandingClient({ user }: { user: unknown }) {
             className="w-5 h-5 bg-[#92B57A] border-2 border-[#1A1A1A] rounded-sm"
           ></motion.div>
           <span className="font-display font-bold text-xl uppercase tracking-tighter">
-            RAG Explorer
+            Ragatouille
           </span>
         </motion.div>
         <div className="hidden md:flex items-center gap-10 font-bold text-[11px] uppercase tracking-[0.2em]">
           {["Product", "Features", "Docs"].map((item) => (
             <Link
               key={item}
-              href={item === "Docs" ? "/coming-soon" : `#${item.toLowerCase()}`}
+              href={item === "Docs" ? "/docs" : `#${item.toLowerCase()}`}
               className="relative group overflow-hidden"
             >
               <span className="group-hover:text-[#92B57A] transition-colors">
@@ -469,11 +469,11 @@ export default function LandingClient({ user }: { user: unknown }) {
             >
               <div className="w-6 h-6 bg-[#92B57A] border-2 border-[#1A1A1A]"></div>
               <span className="font-display font-bold text-2xl uppercase tracking-tighter">
-                RAG Explorer
+                Ragatouille
               </span>
             </motion.div>
             <p className="text-[10px] font-bold opacity-30 uppercase tracking-[0.3em]">
-              © 2026 RAG Explorer Inc. <br />
+              © 2026 Ragatouille <br />
               Engineered for the future.
             </p>
           </div>
@@ -497,22 +497,10 @@ export default function LandingClient({ user }: { user: unknown }) {
             <div className="flex flex-col gap-4 text-[10px] font-bold uppercase tracking-[0.2em]">
               <span className="opacity-20 mb-2">Resources</span>
               <Link
-                href="/coming-soon"
+                href="/docs"
                 className="hover:text-[#92B57A] transition-colors"
               >
                 Documentation
-              </Link>
-              <Link
-                href="/coming-soon"
-                className="hover:text-[#92B57A] transition-colors"
-              >
-                API Reference
-              </Link>
-              <Link
-                href="/coming-soon"
-                className="hover:text-[#92B57A] transition-colors"
-              >
-                Community
               </Link>
             </div>
             <div className="flex flex-col gap-4 text-[10px] font-bold uppercase tracking-[0.2em]">

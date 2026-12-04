@@ -13,7 +13,7 @@ Add a row when a feature ships, and delete the row when the feature is removed.
    curl -s -c /tmp/jar -XPOST localhost:3000/api/login -H 'content-type: application/json' -d "{\"email\":\"$E\",\"password\":\"$P\"}"
    ```
    Every authenticated call below uses `-b /tmp/jar`.
-4. A new account has no BYOK key, so it falls back to `OPENAI_API_KEY` from `.env`.
+4. A new account has no BYOK key. Embeddings and chat use `OPENROUTER_API_KEY` from `.env`; chat falls back to `gpt-4o-mini` (BYOK key, else `OPENAI_API_KEY`) only when every free model fails.
 
 ## Web API
 
@@ -37,8 +37,9 @@ Add a row when a feature ships, and delete the row when the feature is removed.
 | List / create sessions | `curl -s -b /tmp/jar localhost:3000/api/sessions` and `curl -s -b /tmp/jar -XPOST localhost:3000/api/sessions -H 'content-type: application/json' -d '{"title":"t"}'` | GET returns sessions newest first. POST returns 200 with the new row |
 | Session isolation | log in as a second test user and GET the first user's `/api/sessions/<sessionId>/messages` | 404, `Session not found or unauthorized` |
 | Retrieval isolation | the second user asks the Zubrowka question | `citations` is `[]` (never sees user 1's chunks) |
-| BYOK key set / get | `curl -s -b /tmp/jar -XPOST localhost:3000/api/user/key -H 'content-type: application/json' -d '{"apiKey":"sk-test"}'`, then `curl -s -b /tmp/jar localhost:3000/api/user/key` | `{"success":true}`, then `{"apiKey":"sk-test"}` |
-| BYOK key used | with the bogus `sk-test` saved, run the chat command | fails with an OpenAI auth error (proves the user key overrides the env key). Reset with a real key or `""` afterwards |
+| BYOK key rules | POST `{"apiKey":"sk-proj-..."}`, then a fake `sk-or-v1-000…` key | 400 "Only OpenRouter keys are supported…", then 400 "OpenRouter rejected this key." A real `sk-or-` key returns 200 `{"hasKey":true,"last4":"…"}`, and GET then returns only `last4`. Saving `""` clears it |
+| Limit hit | chat while the OpenRouter free quota is exhausted | the `error:` frame and the UI both say exactly `Free limit is over`, and there is no gpt-4o-mini fallback |
+| Too-large upload | ingest a .txt over 150k characters | 413 with the fixed "This doc is too large…" message, and no OpenAI call is made |
 | BYOK invalid input | POST `{"apiKey":123}` | 400, `Invalid API Key format` |
 
 ## Guest mode
@@ -49,7 +50,7 @@ Needs "Allow anonymous sign-ins" on in Supabase (Authentication → Sign In / Pr
 |---|---|---|
 | Start guest | `curl -s -c /tmp/gjar -XPOST localhost:3000/api/guest/start` | 200, `{"userId":"...","sampleChunks":7}`, `/tmp/gjar` holds `sb-*-auth-token` cookies |
 | Sample Document seeded | `curl -s -b /tmp/gjar localhost:3000/api/documents` | `[{"source":"What-is-RAG.txt","chunkCount":7}]` |
-| Guest chat answers from the Sample Document | `curl -sN -b /tmp/gjar -XPOST localhost:3000/api/chat -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"Which vector databases are given as examples?"}]}'` | 200. First line `metadata:{...}` has citations with source `What-is-RAG.txt` and `"model"` set to one of the free models in `GUEST_MODELS` (`apps/web/utils/guest.ts`), or `"gpt-4o-mini"` when every free model is rate-limited. Answer names Pinecone, Weaviate, FAISS |
+| Guest chat answers from the Sample Document | `curl -sN -b /tmp/gjar -XPOST localhost:3000/api/chat -H 'content-type: application/json' -d '{"messages":[{"role":"user","content":"Which vector databases are given as examples?"}]}'` | 200. First line `metadata:{...}` has citations with source `What-is-RAG.txt` and `"model"` set to one of the free models in `FREE_MODELS` (`apps/web/utils/guest.ts`), or `"gpt-4o-mini"` when every free model is rate-limited. Answer names Pinecone, Weaviate, FAISS |
 | Two guests are isolated | start a second guest in `/tmp/gjar2`, list its documents, and chat | each guest sees only its own 7 chunks. Citation ids start with that guest's own user id |
 | Guest can't save a key | `curl -s -b /tmp/gjar -XPOST localhost:3000/api/user/key -H 'content-type: application/json' -d '{"apiKey":"sk-x"}'` | 403 |
 | Guest message limit | send 20 chat messages, then a 21st | the 21st returns 429 `Guest limit reached: 20 messages...` |

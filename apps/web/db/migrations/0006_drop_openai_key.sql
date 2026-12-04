@@ -1,0 +1,1 @@
+ALTER TABLE "profiles" DROP COLUMN "openai_api_key";

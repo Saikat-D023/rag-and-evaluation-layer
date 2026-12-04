@@ -1,7 +1,7 @@
 import * as dotenv from "dotenv";
 import * as fs from "fs";
 import * as path from "path";
-import { chunkText } from "../packages/rag-core";
+import { chunkText, embedTexts } from "../packages/rag-core";
 
 const ROOT = path.join(__dirname, "..");
 for (const f of ["apps/web/.env.local", ".env.local", ".env"])
@@ -13,22 +13,9 @@ const OUT = path.join(ROOT, "packages", "rag-core", "sample-document.ts");
 
 async function main() {
   const chunks = chunkText(fs.readFileSync(SOURCE_FILE, "utf8"));
-  const res = await fetch("https://api.openai.com/v1/embeddings", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ model: "text-embedding-3-small", input: chunks }),
-  });
-  if (!res.ok)
-    throw new Error(`embeddings failed: ${res.status} ${await res.text()}`);
-  const body = (await res.json()) as {
-    data: { embedding: number[]; index: number }[];
-  };
-  const embeddings = body.data
-    .sort((a, b) => a.index - b.index)
-    .map((d) => d.embedding.map((x) => Number(x.toPrecision(7))));
+  const embeddings = (await embedTexts(chunks)).map((e) =>
+    e.map((x) => Number(x.toPrecision(7))),
+  );
   const data = chunks.map((text, i) => ({ text, embedding: embeddings[i]! }));
   fs.writeFileSync(
     OUT,

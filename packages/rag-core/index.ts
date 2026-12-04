@@ -4,13 +4,15 @@ import { OpenAI } from "openai";
 // 1. Import the shared client
 import { getSupabase } from "./supabase";
 import { SAMPLE_DOCUMENT } from "./sample-document";
+import { keywordGraph, type KeywordGraph } from "./keyword-graph";
+
+export { keywordGraph, type KeywordGraph };
 
 // 2. Re-export everything from supabase so it's accessible externally
 export * from "./supabase";
 
 // The OpenAI client will be instantiated locally per function using the provided apiKey
 // fallback to env is handled locally if needed.
-
 
 export function getRAGStatus(): ProjectStatus {
   return {
@@ -19,9 +21,11 @@ export function getRAGStatus(): ProjectStatus {
   };
 }
 
+export const CHUNK_MAX_CHARS = 800;
+
 export const chunkText = (
   text: string,
-  maxChars = 800,
+  maxChars = CHUNK_MAX_CHARS,
   overlapSentences = 1,
 ): string[] => {
   const segmenter = new Intl.Segmenter("en", { granularity: "sentence" });
@@ -99,45 +103,78 @@ export const ownedChunkId = (chunkId: string, userId?: string) =>
 
 export const insertChunks = async (chunks: Chunk[], userId?: string) => {
   console.log(`Upserting ${chunks.length} chunks to Supabase...`);
-  const { data, error } = await getSupabase().from("documents").upsert(
-    chunks.map((c) => ({
-      id: ownedChunkId(c.id, userId),
-      user_id: userId,
-      content: c.text,
-      metadata: c.metadata,
-    })),
-  );
+  const { data, error } = await getSupabase()
+    .from("documents")
+    .upsert(
+      chunks.map((c) => ({
+        id: ownedChunkId(c.id, userId),
+        user_id: userId,
+        content: c.text,
+        metadata: c.metadata,
+      })),
+    );
   if (error) throw error;
   return data;
 };
 
-export const generateEmbeddings = async (text: string, apiKey?: string) => {
-  const openai = new OpenAI({ apiKey: apiKey || process.env.OPENAI_API_KEY });
-  const response = await openai.embeddings.create({
-    model: "text-embedding-3-small",
-    input: text,
-  });
-  return response.data[0]?.embedding;
+export const EMBEDDING_MODEL = "text-embedding-3-small";
+export const EMBEDDING_DIMENSIONS = 1536;
+const EMBEDDING_BATCH = 64;
+export const MATCH_THRESHOLD = 0.15;
+
+export const embedTexts = async (
+  texts: string[],
+  onBatch?: (done: number, total: number) => void,
+): Promise<number[][]> => {
+  if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY is not set");
+  const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+  const out: number[][] = [];
+  for (let i = 0; i < texts.length; i += EMBEDDING_BATCH) {
+    const batch = texts.slice(i, i + EMBEDDING_BATCH);
+    const response = await client.embeddings.create({
+      model: EMBEDDING_MODEL,
+      input: batch,
+    });
+    const vectors = [...response.data]
+      .sort((a, b) => a.index - b.index)
+      .map((d) => d.embedding);
+    if (vectors.length !== batch.length)
+      throw new Error(
+        `embeddings: expected ${batch.length} vectors, got ${vectors.length}`,
+      );
+    out.push(...vectors);
+    onBatch?.(out.length, texts.length);
+  }
+  return out;
+};
+
+export const generateEmbeddings = async (query: string) =>
+  (await embedTexts([query]))[0];
+
+export type IngestProgress = {
+  stage: "embedding" | "saving";
+  done: number;
+  total: number;
 };
 
 export const syncChunksWithEmbeddings = async (
   chunks: Chunk[],
   userId?: string,
-  apiKey?: string,
+  onProgress?: (event: IngestProgress) => void,
 ) => {
   console.log(`Generating embeddings for ${chunks.length} chunks...`);
-  const enrichedChunks = await Promise.all(
-    chunks.map(async (chunk) => {
-      const embedding = await generateEmbeddings(chunk.text, apiKey);
-      return {
-        id: ownedChunkId(chunk.id, userId),
-        user_id: userId,
-        content: chunk.text,
-        metadata: chunk.metadata,
-        embedding: embedding,
-      };
-    }),
+  const embeddings = await embedTexts(
+    chunks.map((c) => c.text),
+    (done, total) => onProgress?.({ stage: "embedding", done, total }),
   );
+  onProgress?.({ stage: "saving", done: 0, total: chunks.length });
+  const enrichedChunks = chunks.map((chunk, i) => ({
+    id: ownedChunkId(chunk.id, userId),
+    user_id: userId,
+    content: chunk.text,
+    metadata: chunk.metadata,
+    embedding: embeddings[i],
+  }));
   const { error } = await getSupabase()
     .from("documents")
     .upsert(enrichedChunks, { onConflict: "id" });
@@ -148,15 +185,22 @@ export const retrieveRelevantChunks = async (
   query: string,
   limit = 3,
   userId?: string,
-  apiKey?: string,
+  sources?: string[],
 ) => {
-  const queryEmbedding = await generateEmbeddings(query, apiKey);
-  const { data, error } = await getSupabase().rpc("match_documents", {
-    query_embedding: queryEmbedding,
-    match_threshold: 0.15,
-    match_count: limit,
-    p_user_id: userId, // Assuming RPC is updated or handles null
-  });
+  const queryEmbedding = await generateEmbeddings(query);
+  const { data, error } = sources?.length
+    ? await getSupabase().rpc("match_documents_scoped", {
+        query_embedding: queryEmbedding,
+        match_count: limit,
+        p_user_id: userId,
+        p_sources: sources,
+      })
+    : await getSupabase().rpc("match_documents", {
+        query_embedding: queryEmbedding,
+        match_threshold: MATCH_THRESHOLD,
+        match_count: limit,
+        p_user_id: userId,
+      });
   if (error) throw error;
   return data;
 };
@@ -203,14 +247,28 @@ export const retrieveKeyword = async (
   query: string,
   limit = 3,
   userId?: string,
+  sources?: string[],
 ): Promise<RetrievedChunk[]> => {
-  const { data, error } = await getSupabase().rpc("match_documents_fts", {
-    query_text: query,
-    match_count: limit,
-    p_user_id: userId ?? null,
-  });
+  const { data, error } = sources?.length
+    ? await getSupabase().rpc("match_documents_fts_scoped", {
+        query_text: query,
+        match_count: limit,
+        p_user_id: userId ?? null,
+        p_sources: sources,
+      })
+    : await getSupabase().rpc("match_documents_fts", {
+        query_text: query,
+        match_count: limit,
+        p_user_id: userId ?? null,
+      });
   if (error) throw error;
   return data ?? [];
+};
+
+export type HybridChunk = RetrievedChunk & {
+  rrfScore: number;
+  similarity?: number;
+  foundBy: ("keyword" | "vector")[];
 };
 
 const RRF_K = 60;
@@ -220,26 +278,96 @@ export const retrieveHybrid = async (
   query: string,
   limit = 3,
   userId?: string,
-  apiKey?: string,
-): Promise<(RetrievedChunk & { rrfScore: number })[]> => {
+  {
+    onStep,
+    sources,
+  }: { onStep?: (step: RetrievalStep) => void; sources?: string[] } = {},
+): Promise<HybridChunk[]> => {
   const depth = Math.max(limit, RRF_CANDIDATES);
+  const timed = async (
+    stage: "keyword" | "vector",
+    run: () => Promise<RetrievedChunk[]>,
+  ) => {
+    onStep?.({ stage, status: "active" });
+    const started = Date.now();
+    let result: RetrievedChunk[];
+    try {
+      result = await run();
+    } catch (error) {
+      onStep?.({ stage, status: "error", ms: Date.now() - started });
+      throw error;
+    }
+    onStep?.({
+      stage,
+      status: "done",
+      count: result.length,
+      ms: Date.now() - started,
+    });
+    return result;
+  };
   const [vector, keyword] = await Promise.all([
-    retrieveRelevantChunks(query, depth, userId, apiKey) as Promise<
-      RetrievedChunk[]
-    >,
-    retrieveKeyword(query, depth, userId),
+    timed(
+      "vector",
+      async () =>
+        ((await retrieveRelevantChunks(query, depth, userId, sources)) ??
+          []) as (RetrievedChunk & { similarity?: number })[],
+    ),
+    timed("keyword", () => retrieveKeyword(query, depth, userId, sources)),
   ]);
-  const fused = new Map<string, RetrievedChunk & { rrfScore: number }>();
-  for (const list of [vector ?? [], keyword]) {
+  const started = Date.now();
+  const fused = new Map<string, HybridChunk>();
+  for (const [by, list] of [
+    ["vector", vector],
+    ["keyword", keyword],
+  ] as const) {
     list.forEach((chunk, rank) => {
-      const entry = fused.get(chunk.id) ?? { ...chunk, rrfScore: 0 };
+      const entry: HybridChunk = fused.get(chunk.id) ?? {
+        id: chunk.id,
+        content: chunk.content,
+        metadata: chunk.metadata,
+        rrfScore: 0,
+        foundBy: [],
+      };
       entry.rrfScore += 1 / (RRF_K + rank + 1);
+      entry.foundBy.push(by);
+      if ("similarity" in chunk && typeof chunk.similarity === "number")
+        entry.similarity = chunk.similarity;
       fused.set(chunk.id, entry);
     });
   }
-  return [...fused.values()]
+  const top = [...fused.values()]
     .sort((a, b) => b.rrfScore - a.rrfScore)
     .slice(0, limit);
+  onStep?.({
+    stage: "fusion",
+    status: "done",
+    count: top.length,
+    candidates: fused.size,
+    ms: Date.now() - started,
+  });
+  return top;
+};
+
+export type RetrievalStep = {
+  stage: "keyword" | "vector" | "fusion";
+  status: "active" | "done" | "error";
+  count?: number;
+  candidates?: number;
+  ms?: number;
+};
+
+export const buildKeywordGraph = async (
+  userId: string,
+  source: string,
+): Promise<KeywordGraph | null> => {
+  const { data, error } = await getSupabase()
+    .from("documents")
+    .select("content")
+    .eq("user_id", userId)
+    .eq("metadata->>source", source);
+  if (error) throw error;
+  if (!data || data.length === 0) return null;
+  return keywordGraph(data.map((r) => r.content as string));
 };
 
 export const SAMPLE_DOCUMENT_SOURCE = SAMPLE_DOCUMENT.source;
@@ -257,4 +385,32 @@ export const seedSampleDocument = async (userId: string) => {
     .upsert(rows, { onConflict: "id" });
   if (error) throw error;
   return rows.length;
+};
+
+export const reembedAllDocuments = async (
+  onProgress?: (done: number) => void,
+) => {
+  const PAGE = 200;
+  let done = 0;
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await getSupabase()
+      .from("documents")
+      .select("id, content")
+      .order("id")
+      .range(from, from + PAGE - 1);
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    const embeddings = await embedTexts(data.map((r) => r.content as string));
+    for (let i = 0; i < data.length; i++) {
+      const { error: updateError } = await getSupabase()
+        .from("documents")
+        .update({ embedding: embeddings[i] })
+        .eq("id", data[i]!.id);
+      if (updateError) throw updateError;
+    }
+    done += data.length;
+    onProgress?.(done);
+    if (data.length < PAGE) break;
+  }
+  return done;
 };

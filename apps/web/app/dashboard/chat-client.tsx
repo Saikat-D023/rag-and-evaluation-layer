@@ -2,96 +2,77 @@
 
 import { useState, useRef, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import { createClient } from "@/utils/supabase/client";
 import { startGuestSession } from "@/utils/start-guest";
-import Link from "next/link";
-import { motion, AnimatePresence } from "framer-motion";
+import {
+  CHAT_STEPS,
+  FREE_LIMIT_MESSAGE,
+  UPLOAD_STEPS,
+  type PipelineStep,
+} from "@/utils/pipeline";
+import { PipelineSteps } from "./pipeline-steps";
+import { MessageBody } from "./message-body";
+import { SidePanel, type PanelTab } from "./side-panel";
+import type {
+  Citation,
+  DocumentStat,
+  GraphData,
+  Message,
+  Session,
+} from "./types";
 
-type Message = {
-  id: string;
-  role: "user" | "assistant";
-  content: string;
-  isStreaming?: boolean;
-};
+const UPLOAD_WEIGHTS = { upload: 1, read: 1, chunk: 1, embed: 6, save: 1 };
 
-type Session = {
-  id: string;
-  title: string;
-  updatedAt: string;
-};
+const time = (ms?: number) =>
+  ms
+    ? new Date(ms).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "";
 
-type DocumentStat = {
-  source: string;
-  chunkCount: number;
-};
+const upsertStep = (m: Message, step: PipelineStep): Message => ({
+  ...m,
+  steps: {
+    ...m.steps,
+    [step.id]: { ...m.steps?.[step.id], ...step },
+  },
+});
 
-const STREAMING_STAGES = [
-  "Thinking...",
-  "Generating report...",
-  "Finalizing response...",
-];
+const shortModel = (model?: string) =>
+  model ? model.replace(/^[^/]+\//, "").replace(/:free$/, "") : "";
 
 export default function ChatClient({
   userEmail,
   isGuest,
+  guestId,
+  engine,
 }: {
   userEmail: string | null;
   isGuest: boolean;
+  guestId: string | null;
+  engine: { chatModels: string[]; embeddingModel: string; chunkChars: number };
 }) {
   const signedIn = !!userEmail || isGuest;
+  const router = useRouter();
+  const supabase = createClient();
+
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
-  const [apiKey, setApiKey] = useState("");
-  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
-  const [tempApiKey, setTempApiKey] = useState("");
-
-  useEffect(() => {
-    if (userEmail) {
-      fetch("/api/user/key")
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.apiKey) {
-            setApiKey(data.apiKey);
-            setTempApiKey(data.apiKey);
-          }
-        })
-        .catch((err) => console.error("Failed to load API key", err));
-    }
-  }, [userEmail]);
-
-  const saveApiKey = async () => {
-    if (!signedIn) {
-      setShowAuthModal(true);
-      setShowApiKeyModal(false);
-      return;
-    }
-    try {
-      const res = await fetch("/api/user/key", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ apiKey: tempApiKey }),
-      });
-      if (res.ok) {
-        setApiKey(tempApiKey);
-        setShowApiKeyModal(false);
-      } else {
-        alert("Failed to save API key securely.");
-      }
-    } catch (err) {
-      console.error(err);
-      alert("Failed to save API key.");
-    }
-  };
-
   const [isUploading, setIsUploading] = useState(false);
-  const [loadingLabel, setLoadingLabel] = useState(STREAMING_STAGES[0]);
+  const [lastModel, setLastModel] = useState<string | null>(null);
 
-  const [activeSection, setActiveSection] = useState<
-    "history" | "documents" | "settings" | null
-  >(null);
-  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [keyLast4, setKeyLast4] = useState<string | null>(null);
+  const [tempApiKey, setTempApiKey] = useState("");
+  const [keyError, setKeyError] = useState<string | null>(null);
+  const [savingKey, setSavingKey] = useState(false);
+  const [showApiKeyModal, setShowApiKeyModal] = useState(false);
   const [showAuthModal, setShowAuthModal] = useState(false);
+
+  const [isSidebarOpen, setIsSidebarOpen] = useState(true);
+  const [section, setSection] = useState<"history" | "settings" | null>(null);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [documents, setDocuments] = useState<DocumentStat[]>([]);
   const [storage, setStorage] = useState({
@@ -100,134 +81,114 @@ export default function ChatClient({
     maxChunks: 10000,
   });
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const [scope, setScope] = useState<string[]>([]);
+
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [panelTab, setPanelTab] = useState<PanelTab>("sources");
+  const [maximized, setMaximized] = useState(false);
+  const [sourcesFor, setSourcesFor] = useState<string | null>(null);
+  const [highlighted, setHighlighted] = useState<number | null>(null);
+  const [graphs, setGraphs] = useState<Record<string, GraphData>>({});
+  const [graphSource, setGraphSource] = useState<string | null>(null);
+  const [graphLoading, setGraphLoading] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const router = useRouter();
-  const supabase = createClient();
+
+  const patch = (id: string, fn: (m: Message) => Message) =>
+    setMessages((prev) => prev.map((m) => (m.id === id ? fn(m) : m)));
 
   useEffect(() => {
-    const handleResize = () => {
-      if (window.innerWidth < 1024) {
-        setIsSidebarOpen(false);
-      } else {
-        setIsSidebarOpen(true);
-      }
-    };
-    handleResize();
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
+    if (!userEmail) return;
+    fetch("/api/user/key")
+      .then((res) => res.json())
+      .then((data) => setKeyLast4(data.last4 ?? null))
+      .catch((err) => console.error("Failed to load API key", err));
+  }, [userEmail]);
+
+  useEffect(() => {
+    const onResize = () => setIsSidebarOpen(window.innerWidth >= 1024);
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
   }, []);
 
   const fetchStorage = useCallback(async () => {
     if (!signedIn) return;
-    try {
-      const res = await fetch("/api/storage");
-      if (res.ok) setStorage(await res.json());
-    } catch (error: unknown) {
-      const err = error as { message?: string };
-      console.error("Storage fetch failed", err.message);
-    }
+    const res = await fetch("/api/storage").catch(() => null);
+    if (res?.ok) setStorage(await res.json());
+  }, [signedIn]);
+
+  const fetchDocuments = useCallback(async () => {
+    if (!signedIn) return;
+    const res = await fetch("/api/documents").catch(() => null);
+    if (res?.ok) setDocuments(await res.json());
+  }, [signedIn]);
+
+  const fetchSessions = useCallback(async () => {
+    if (!signedIn) return;
+    const res = await fetch("/api/sessions").catch(() => null);
+    if (res?.ok) setSessions(await res.json());
   }, [signedIn]);
 
   useEffect(() => {
-    if (signedIn) {
-      fetchStorage();
-    }
-  }, [signedIn, fetchStorage]);
+    fetchStorage();
+    fetchDocuments();
+    fetchSessions();
+  }, [fetchStorage, fetchDocuments, fetchSessions]);
 
-  const fetchSessions = async () => {
-    if (!signedIn) return;
-    try {
-      const res = await fetch("/api/sessions");
-      if (res.ok) setSessions(await res.json());
-    } catch (error: unknown) {
-      const err = error as { message?: string };
-      console.error("Sessions fetch failed", err.message);
-    }
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
+  }, [messages]);
+
+  const requireSignIn = () => {
+    if (signedIn) return false;
+    setShowAuthModal(true);
+    return true;
   };
 
-  const fetchDocuments = async () => {
-    if (!signedIn) return;
-    try {
-      const res = await fetch("/api/documents");
-      if (res.ok) setDocuments(await res.json());
-    } catch (error: unknown) {
-      const err = error as { message?: string };
-      console.error("Documents fetch failed", err.message);
-    }
-  };
-
-  const loadSession = async (sessionId: string) => {
-    if (!signedIn) return;
-    try {
-      const res = await fetch(`/api/sessions/${sessionId}/messages`);
-      if (res.ok) {
-        const msgs = await res.json();
-        setMessages(msgs);
-        setCurrentSessionId(sessionId);
-        // Close sidebar on mobile after selection
-        if (window.innerWidth < 1024) setIsSidebarOpen(false);
-      }
-    } catch (error: unknown) {
-      const err = error as { message?: string };
-      console.error("Failed to load session messages", err.message);
-    }
-  };
-
-  const toggleSection = (section: "history" | "documents" | "settings") => {
-    if (!signedIn && (section === "history" || section === "documents")) {
-      setShowAuthModal(true);
-      return;
-    }
-    if (activeSection === section) {
-      setActiveSection(null);
-    } else {
-      setActiveSection(section);
-      if (section === "history") fetchSessions();
-      if (section === "documents") fetchDocuments();
-    }
-  };
-
-  const startNewSession = () => {
-    if (!signedIn) {
-      setShowAuthModal(true);
-      return;
-    }
-    setCurrentSessionId(null);
-    setMessages([]);
-    setActiveSection(null);
-    // Close sidebar on mobile after selection
+  const closeSidebarOnMobile = () => {
     if (window.innerWidth < 1024) setIsSidebarOpen(false);
   };
 
-  useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-    }
-  }, [messages, isStreaming]);
+  const loadSession = async (sessionId: string) => {
+    const res = await fetch(`/api/sessions/${sessionId}/messages`).catch(
+      () => null,
+    );
+    if (!res?.ok) return;
+    const rows: {
+      id: string;
+      role: "user" | "assistant";
+      content: string;
+      createdAt?: string;
+      metadata?: { citations?: Citation[]; model?: string } | null;
+    }[] = await res.json();
+    setMessages(
+      rows.map((r) => ({
+        id: r.id,
+        role: r.role,
+        content: r.content,
+        kind: "chat",
+        createdAt: r.createdAt ? Date.parse(r.createdAt) : undefined,
+        citations: (r.metadata?.citations ?? []).map((c, i) => ({
+          ...c,
+          n: c.n ?? i + 1,
+        })),
+        model: r.metadata?.model,
+      })),
+    );
+    setCurrentSessionId(sessionId);
+    setSourcesFor(null);
+    closeSidebarOnMobile();
+  };
 
-  useEffect(() => {
-    if (!isStreaming) {
-      setLoadingLabel(STREAMING_STAGES[0]);
-      return;
-    }
-
-    setLoadingLabel(STREAMING_STAGES[0]);
-
-    const thinkingTimer = window.setTimeout(() => {
-      setLoadingLabel(STREAMING_STAGES[1]);
-    }, 5000);
-
-    const finalizingTimer = window.setTimeout(() => {
-      setLoadingLabel(STREAMING_STAGES[2]);
-    }, 10000);
-
-    return () => {
-      window.clearTimeout(thinkingTimer);
-      window.clearTimeout(finalizingTimer);
-    };
-  }, [isStreaming]);
+  const startNewSession = () => {
+    if (requireSignIn()) return;
+    setCurrentSessionId(null);
+    setMessages([]);
+    setSourcesFor(null);
+    closeSidebarOnMobile();
+  };
 
   const handleSignOut = async () => {
     if (isGuest) {
@@ -242,853 +203,1001 @@ export default function ChatClient({
     }
   };
 
-  const parseResponsePayload = async (res: Response) => {
-    const contentType = res.headers.get("content-type") || "";
-    if (contentType.includes("application/json")) {
-      return res.json();
+  const openKeyModal = () => {
+    setTempApiKey("");
+    setKeyError(null);
+    setShowApiKeyModal(true);
+  };
+
+  const saveApiKey = async () => {
+    if (requireSignIn()) return;
+    setSavingKey(true);
+    setKeyError(null);
+    try {
+      const res = await fetch("/api/user/key", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ apiKey: tempApiKey }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setKeyError(body.error || `Could not save the key (${res.status})`);
+        return;
+      }
+      setKeyLast4(body.last4 ?? null);
+      setTempApiKey("");
+      setShowApiKeyModal(false);
+    } catch {
+      setKeyError("Could not save the key. Check your connection.");
+    } finally {
+      setSavingKey(false);
     }
-    const text = await res.text();
-    return { error: text || `Request failed with status ${res.status}` };
+  };
+
+  const openSources = (messageId: string, n: number | null) => {
+    setSourcesFor(messageId);
+    setHighlighted(n);
+    setPanelTab("sources");
+    setPanelOpen(true);
+  };
+
+  const openGraph = (source: string) => {
+    setGraphSource(source);
+    setPanelTab("graph");
+    setPanelOpen(true);
+  };
+
+  const buildGraph = async (source: string) => {
+    if (requireSignIn()) return;
+    closeSidebarOnMobile();
+    if (graphs[source]) {
+      openGraph(source);
+      return;
+    }
+    setGraphLoading(source);
+    setGraphSource(source);
+    setPanelTab("graph");
+    setPanelOpen(true);
+    try {
+      const res = await fetch(
+        `/api/documents/graph?source=${encodeURIComponent(source)}`,
+      );
+      const body = await res.json();
+      if (!res.ok) throw new Error(body.error || `Failed (${res.status})`);
+      setGraphs((g) => ({ ...g, [source]: body as GraphData }));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          kind: "graph",
+          content: "",
+          graphSource: source,
+          createdAt: Date.now(),
+        },
+      ]);
+    } catch (err) {
+      alert(
+        `Could not build graph: ${err instanceof Error ? err.message : err}`,
+      );
+      setPanelOpen(false);
+    } finally {
+      setGraphLoading(null);
+    }
   };
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    if (!apiKey && !isGuest) {
-      setShowApiKeyModal(true);
-      return;
-    }
-
+    const msgId = crypto.randomUUID();
     setIsUploading(true);
-    const formData = new FormData();
-    formData.append("file", file);
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: msgId,
+        role: "assistant",
+        kind: "upload",
+        content: file.name,
+        isStreaming: true,
+        stepOrder: UPLOAD_STEPS,
+        steps: {
+          upload: {
+            id: "upload",
+            status: "active",
+            detail: `${file.name} · ${(file.size / 1024).toFixed(0)} KB`,
+          },
+        },
+        createdAt: Date.now(),
+      },
+    ]);
 
+    const fail = (error: string, errorTitle?: string) =>
+      patch(msgId, (m) => {
+        const active =
+          UPLOAD_STEPS.find((id) => m.steps?.[id]?.status === "active") ??
+          "upload";
+        return {
+          ...upsertStep(m, { id: active, status: "error", detail: error }),
+          error: true,
+          errorTitle,
+        };
+      });
+
+    const startedAt = Date.now();
     try {
+      const formData = new FormData();
+      formData.append("file", file);
       const res = await fetch("/api/ingest", {
         method: "POST",
         body: formData,
+        headers: { Accept: "application/x-ndjson" },
       });
-
-      const payload = await parseResponsePayload(res);
-
-      if (res.ok) {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: crypto.randomUUID(),
-            role: "assistant",
-            content: `Document added successfully: ${file.name}`,
-          },
-        ]);
+      patch(msgId, (m) =>
+        upsertStep(m, {
+          id: "upload",
+          status: "done",
+          ms: Date.now() - startedAt,
+        }),
+      );
+      if (!res.ok || !res.body) {
+        const body = await res.json().catch(() => ({}));
+        fail(body.error || `Upload failed (${res.status})`, body.title);
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finished = false;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          const line = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 1);
+          if (!line) continue;
+          const event = JSON.parse(line);
+          if (event.type === "step") {
+            const { type: _type, ...step } = event;
+            void _type;
+            patch(msgId, (m) => upsertStep(m, step as PipelineStep));
+          } else if (event.type === "error") {
+            fail(event.error);
+          } else if (event.type === "done") {
+            finished = true;
+          }
+        }
+      }
+      if (finished) {
+        setScope((s) => (s.includes(file.name) ? s : [...s, file.name]));
+        fetchDocuments();
         fetchStorage();
-        if (activeSection === "documents") fetchDocuments();
-      } else {
-        throw new Error(
-          payload.error || payload.message || "Failed to upload document",
-        );
       }
-    } catch (err: unknown) {
-      const error = err as { message?: string };
-      console.error(err);
-      alert(`Error uploading document: ${error.message ?? "Unknown error"}`);
+    } catch (err) {
+      fail(err instanceof Error ? err.message : "Upload failed");
     } finally {
+      patch(msgId, (m) => ({ ...m, isStreaming: false }));
       setIsUploading(false);
-      if (fileInputRef.current) {
-        fileInputRef.current.value = "";
-      }
+      if (fileInputRef.current) fileInputRef.current.value = "";
     }
   };
 
   const handleSubmit = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!input.trim() || isStreaming) return;
-
-    if (!apiKey && !isGuest) {
-      setShowApiKeyModal(true);
-      return;
-    }
+    e?.preventDefault();
+    if (!input.trim() || isStreaming || requireSignIn()) return;
 
     const userMsg: Message = {
       id: crypto.randomUUID(),
       role: "user",
+      kind: "chat",
       content: input.trim(),
+      scope,
+      createdAt: Date.now(),
     };
-    const assistantMsgId = crypto.randomUUID();
-    const assistantMsg: Message = {
-      id: assistantMsgId,
-      role: "assistant",
-      content: "",
-      isStreaming: true,
-    };
+    const assistantId = crypto.randomUUID();
+    const history = messages
+      .filter((m) => (m.kind ?? "chat") === "chat" && !m.error && m.content)
+      .concat(userMsg)
+      .map((m) => ({ role: m.role, content: m.content }));
 
-    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+    setMessages((prev) => [
+      ...prev,
+      userMsg,
+      {
+        id: assistantId,
+        role: "assistant",
+        kind: "chat",
+        content: "",
+        isStreaming: true,
+        stepOrder: CHAT_STEPS,
+        steps: {},
+        createdAt: Date.now(),
+      },
+    ]);
     setInput("");
     setIsStreaming(true);
 
     try {
-      const response = await fetch("/api/chat", {
+      const res = await fetch("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          messages: messages.concat(userMsg).map((m) => ({
-            role: m.role,
-            content: m.content,
-          })),
+          messages: history,
           sessionId: currentSessionId,
+          steps: true,
+          sources: scope,
         }),
       });
-
-      if (!response.ok) {
-        const payload = await parseResponsePayload(response);
-        throw new Error(payload.error || `Request failed (${response.status})`);
+      if (!res.ok || !res.body) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `Request failed (${res.status})`);
       }
-      if (!response.body) throw new Error("No readable stream");
-
-      const reader = response.body.getReader();
+      const reader = res.body.getReader();
       const decoder = new TextDecoder();
-
       let buffer = "";
-      let isMetadataParsed = false;
-
+      let inBody = false;
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-
-        const text = decoder.decode(value, { stream: true });
-        buffer += text;
-
-        if (!isMetadataParsed && buffer.startsWith("metadata:")) {
-          const splitPoint = buffer.indexOf("\n\n");
-          if (splitPoint !== -1) {
-            const metadataStr = buffer.slice(9, splitPoint);
-            try {
-              const parsedMeta = JSON.parse(metadataStr);
-              if (parsedMeta.sessionId && !currentSessionId) {
-                setCurrentSessionId(parsedMeta.sessionId);
+        buffer += decoder.decode(value, { stream: true });
+        if (!inBody) {
+          let idx;
+          while (!inBody && (idx = buffer.indexOf("\n\n")) !== -1) {
+            const frame = buffer.slice(0, idx);
+            if (frame.startsWith("step:")) {
+              const step = JSON.parse(frame.slice(5)) as PipelineStep;
+              patch(assistantId, (m) => upsertStep(m, step));
+            } else if (frame.startsWith("metadata:")) {
+              const meta = JSON.parse(frame.slice(9));
+              if (meta.sessionId && !currentSessionId) {
+                setCurrentSessionId(meta.sessionId);
               }
-            } catch (error: unknown) {
-              // Ignore metadata parsing errors
-              void error;
+              if (typeof meta.model === "string") setLastModel(meta.model);
+              patch(assistantId, (m) => ({
+                ...m,
+                citations: meta.citations ?? [],
+                model: meta.model,
+              }));
+              inBody = true;
+            } else if (frame.startsWith("error:")) {
+              throw new Error(JSON.parse(frame.slice(6)).error);
+            } else {
+              inBody = true;
+              break;
             }
-
-            const remainingText = buffer.slice(splitPoint + 2);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, content: m.content + remainingText }
-                  : m,
-              ),
-            );
-            isMetadataParsed = true;
+            buffer = buffer.slice(idx + 2);
           }
-        } else if (isMetadataParsed) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantMsgId ? { ...m, content: m.content + text } : m,
-            ),
-          );
-        } else {
-          if (!buffer.startsWith("metadata:")) {
-            isMetadataParsed = true;
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? { ...m, content: m.content + text }
-                  : m,
-              ),
-            );
-          }
+          if (!inBody) continue;
+        }
+        if (buffer) {
+          const text = buffer;
+          buffer = "";
+          patch(assistantId, (m) => ({ ...m, content: m.content + text }));
         }
       }
+      fetchSessions();
     } catch (err) {
-      console.error(err);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === assistantMsgId
-            ? {
-                ...m,
-                content:
-                  m.content +
-                  `\n[${err instanceof Error ? err.message : "Connection Error"}]`,
-              }
-            : m,
-        ),
-      );
+      const message = err instanceof Error ? err.message : "Connection error";
+      patch(assistantId, (m) => {
+        const failed =
+          CHAT_STEPS.find((id) => m.steps?.[id]?.status === "error") ??
+          CHAT_STEPS.find((id) => m.steps?.[id]?.status === "active") ??
+          "generate";
+        const steps = Object.fromEntries(
+          Object.entries(m.steps ?? {}).map(([id, s]) => [
+            id,
+            s.status === "active"
+              ? { ...s, status: "pending" as const, detail: "stopped" }
+              : s,
+          ]),
+        );
+        return {
+          ...upsertStep(
+            { ...m, steps },
+            { id: failed, status: "error", detail: message },
+          ),
+          error: true,
+          content:
+            m.content ||
+            (message === FREE_LIMIT_MESSAGE
+              ? message
+              : `Something went wrong: ${message}`),
+          limitOnChat: message === FREE_LIMIT_MESSAGE && failed === "generate",
+        };
+      });
     } finally {
       setIsStreaming(false);
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === assistantMsgId ? { ...m, isStreaming: false } : m,
-        ),
-      );
+      patch(assistantId, (m) => ({ ...m, isStreaming: false }));
     }
   };
 
+  const sourcesMessage =
+    messages.find((m) => m.id === sourcesFor) ??
+    [...messages].reverse().find((m) => m.citations?.length);
+  const panelCitations = sourcesMessage?.citations ?? [];
+  const lastCitedId = [...messages]
+    .reverse()
+    .find((m) => m.citations?.length)?.id;
+  const totalChunks = documents.reduce((a, d) => a + d.chunkCount, 0);
+
+  const navRow =
+    "w-full flex items-center justify-between px-5 py-3.5 border-b-2 border-[#1A1A1A] text-[13px] font-semibold transition-colors";
+
   return (
-    <div className="flex h-screen w-full font-sans text-[#1A1A1A] overflow-hidden selection:bg-[#92B57A] selection:text-white relative">
-      {/* MOBILE BACKDROP */}
-      <AnimatePresence>
-        {isSidebarOpen && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={() => setIsSidebarOpen(false)}
-            className="fixed inset-0 bg-black/50 z-40 lg:hidden"
-          />
-        )}
-      </AnimatePresence>
-
-      {/* LEFT SIDEBAR */}
-      <AnimatePresence mode="wait">
-        {isSidebarOpen && (
-          <motion.div
-            initial={{ x: -260 }}
-            animate={{ x: 0 }}
-            exit={{ x: -260 }}
-            transition={{
-              type: "spring" as const,
-              stiffness: 100,
-              damping: 20,
-            }}
-            className="fixed lg:relative z-50 lg:z-auto w-[260px] h-full shrink-0 border-r-2 border-[#1A1A1A] flex flex-col bg-white overflow-hidden"
-          >
-            <div className="bg-[#92B57A] border-b-2 border-[#1A1A1A] p-6 font-display font-black uppercase text-xl leading-none flex items-center gap-2">
-              <div className="w-4 h-4 bg-white border-2 border-[#1A1A1A]"></div>
-              RAG EXPLORER
-            </div>
-
-            <nav className="flex-1 flex flex-col uppercase font-bold text-[10px] tracking-widest overflow-y-auto">
-              <motion.button
-                whileHover={{ backgroundColor: "#1A1A1A", color: "#FFFFFF" }}
-                whileTap={{ scale: 0.98 }}
-                onClick={startNewSession}
-                className="text-left border-b-2 border-[#1A1A1A] p-5 bg-[#D1D1F7] text-[#1A1A1A] transition-colors flex items-center justify-between group"
-              >
-                <span>New Chat</span>
-                <motion.span
-                  animate={{ rotate: [0, 90, 0] }}
-                  transition={{ duration: 2, repeat: Infinity }}
-                  className="text-xl leading-none"
-                >
-                  +
-                </motion.span>
-              </motion.button>
-
-              {/* HISTORY SECTION */}
-              <button
-                onClick={() => toggleSection("history")}
-                className={`text-left border-b-2 border-[#1A1A1A] p-5 transition-colors flex justify-between items-center ${activeSection === "history" ? "bg-[#F9F8F3]" : "hover:bg-[#F9F8F3]"}`}
-              >
-                History
-                <motion.span
-                  animate={{ rotate: activeSection === "history" ? 90 : 0 }}
-                  className="text-[10px]"
-                >
-                  ▶
-                </motion.span>
-              </button>
-              <AnimatePresence>
-                {activeSection === "history" && (
-                  <motion.div
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    className="bg-[#F9F8F3] border-b-2 border-[#1A1A1A] p-2 flex flex-col max-h-[300px] overflow-y-auto gap-1"
-                  >
-                    {sessions.length === 0 ? (
-                      <div className="p-4 text-[10px] opacity-50 text-center normal-case font-medium">
-                        No past sessions
-                      </div>
-                    ) : (
-                      sessions.map((s) => (
-                        <motion.button
-                          initial={{ x: -10, opacity: 0 }}
-                          animate={{ x: 0, opacity: 1 }}
-                          key={s.id}
-                          onClick={() => loadSession(s.id)}
-                          className={`text-left p-3 text-[10px] normal-case truncate border-2 border-[#1A1A1A] transition-all ${currentSessionId === s.id ? "bg-[#92B57A] text-white shadow-[2px_2px_0px_0px_rgba(26,26,26,1)]" : "bg-white hover:shadow-[2px_2px_0px_0px_rgba(26,26,26,1)] hover:-translate-y-0.5"}`}
-                        >
-                          {s.title}
-                        </motion.button>
-                      ))
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
-              {/* DOCUMENTS SECTION */}
-              <button
-                onClick={() => toggleSection("documents")}
-                className={`text-left border-b-2 border-[#1A1A1A] p-5 transition-colors flex justify-between items-center ${activeSection === "documents" ? "bg-[#F9F8F3]" : "hover:bg-[#F9F8F3]"}`}
-              >
-                Documents
-                <motion.span
-                  animate={{ rotate: activeSection === "documents" ? 90 : 0 }}
-                  className="text-[10px]"
-                >
-                  ▶
-                </motion.span>
-              </button>
-              <AnimatePresence>
-                {activeSection === "documents" && (
-                  <motion.div
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    className="bg-[#F9F8F3] border-b-2 border-[#1A1A1A] p-2 flex flex-col max-h-[300px] overflow-y-auto gap-2"
-                  >
-                    {documents.length === 0 ? (
-                      <div className="p-4 text-[10px] opacity-50 text-center normal-case font-medium">
-                        No documents indexed
-                      </div>
-                    ) : (
-                      documents.map((doc, idx) => (
-                        <motion.div
-                          initial={{ scale: 0.95, opacity: 0 }}
-                          animate={{ scale: 1, opacity: 1 }}
-                          key={idx}
-                          className="flex flex-col p-3 bg-white border-2 border-[#1A1A1A] text-[10px] normal-case shadow-[2px_2px_0px_0px_rgba(26,26,26,1)]"
-                        >
-                          <div className="font-bold truncate uppercase tracking-tighter">
-                            {doc.source}
-                          </div>
-                          <div className="opacity-50 mt-1 font-black">
-                            {doc.chunkCount} internal chunks
-                          </div>
-                        </motion.div>
-                      ))
-                    )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
-              {/* SETTINGS SECTION */}
-              <button
-                onClick={() => toggleSection("settings")}
-                className={`text-left border-b-2 border-[#1A1A1A] p-5 transition-colors flex justify-between items-center ${activeSection === "settings" ? "bg-[#F9F8F3]" : "hover:bg-[#F9F8F3]"}`}
-              >
-                Settings
-                <motion.span
-                  animate={{ rotate: activeSection === "settings" ? 90 : 0 }}
-                  className="text-[10px]"
-                >
-                  ▶
-                </motion.span>
-              </button>
-              <AnimatePresence>
-                {activeSection === "settings" && (
-                  <motion.div
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                    className="bg-[#F9F8F3] border-b-2 border-[#1A1A1A] p-4 flex flex-col text-[10px] normal-case gap-4"
-                  >
-                    <div className="space-y-1">
-                      <span className="font-black uppercase text-[8px] opacity-40 tracking-[0.2em]">
-                        LLM Engine
-                      </span>
-                      <div className="font-bold">GPT-4o-mini</div>
-                    </div>
-                    <div className="space-y-1">
-                      <span className="font-black uppercase text-[8px] opacity-40 tracking-[0.2em]">
-                        Embeddings
-                      </span>
-                      <div className="font-bold">text-embedding-3-small</div>
-                    </div>
-                    <div className="space-y-1">
-                      <span className="font-black uppercase text-[8px] opacity-40 tracking-[0.2em]">
-                        Chunk Size
-                      </span>
-                      <div className="font-bold">500 characters</div>
-                    </div>
-                    <div className="space-y-1">
-                      <span className="font-black uppercase text-[8px] opacity-40 tracking-[0.2em]">
-                        Search Strategy
-                      </span>
-                      <div className="font-bold">Hybrid (BM25 + Vector)</div>
-                    </div>
-                    <div className="space-y-1 mt-4 border-t-2 border-[#1A1A1A] pt-4">
-                      <span className="font-black uppercase text-[8px] opacity-40 tracking-[0.2em]">
-                        OpenAI API Key
-                      </span>
-                      <div className="flex justify-between items-center mt-1">
-                        <div className="font-bold font-mono tracking-tight text-xs bg-black/5 px-2 py-1 truncate max-w-[150px]">
-                          {apiKey ? `sk-...${apiKey.slice(-4)}` : "Not Set"}
-                        </div>
-                        <button
-                          onClick={() => {
-                            setTempApiKey(apiKey);
-                            setShowApiKeyModal(true);
-                          }}
-                          className="bg-[#1A1A1A] text-white px-3 py-1.5 text-[8px] font-black uppercase hover:bg-[#92B57A] transition-colors shadow-[2px_2px_0px_0px_rgba(146,181,122,1)]"
-                        >
-                          Edit
-                        </button>
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </nav>
-
-            <div className="p-6 border-t-2 border-[#1A1A1A] bg-white flex flex-col gap-4">
-              <div className="text-[9px] font-black uppercase flex justify-between items-end tracking-widest">
-                <span>
-                  Storage ({storage.totalChunks}/{storage.maxChunks})
-                </span>
-                <span className="text-[#92B57A]">{storage.percentage}%</span>
-              </div>
-              <div className="h-3 w-full border-2 border-[#1A1A1A] bg-[#F9F8F3] p-0.5 overflow-hidden">
-                <motion.div
-                  initial={{ width: 0 }}
-                  animate={{ width: `${storage.percentage}%` }}
-                  className="h-full bg-[#92B57A]"
-                />
-              </div>
-              <motion.button
-                whileHover={{
-                  scale: 1.02,
-                  backgroundColor: "#1A1A1A",
-                  color: "#FFFFFF",
-                }}
-                whileTap={{ scale: 0.98 }}
-                onClick={handleSignOut}
-                className={`w-full border-2 border-[#1A1A1A] p-3 text-[10px] font-black uppercase tracking-widest transition-all shadow-[4px_4px_0px_0px_rgba(26,26,26,1)] ${signedIn ? "bg-white" : "bg-[#92B57A] text-white"}`}
-              >
-                {signedIn ? "Sign Out" : "Sign In"}
-              </motion.button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* MAIN PANEL */}
-      <div className="flex-1 flex flex-col h-full bg-[#F9F8F3] overflow-hidden">
-        {/* Top bar */}
-        <motion.div
-          initial={{ y: -80 }}
-          animate={{ y: 0 }}
-          className="h-[80px] border-b-2 border-[#1A1A1A] flex items-center px-4 sm:px-8 justify-between shrink-0 bg-white z-10"
-        >
-          <div className="flex items-center gap-4">
-            <button
-              onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-              className="p-2 border-2 border-[#1A1A1A] bg-white shadow-[2px_2px_0px_0px_rgba(26,26,26,1)] active:shadow-none active:translate-x-0.5 active:translate-y-0.5 transition-all"
-              title={isSidebarOpen ? "Close Sidebar" : "Open Sidebar"}
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <line x1="3" y1="12" x2="21" y2="12"></line>
-                <line x1="3" y1="6" x2="21" y2="6"></line>
-                <line x1="3" y1="18" x2="21" y2="18"></line>
-              </svg>
-            </button>
-            <motion.div
-              whileHover={{ rotate: 15 }}
-              className="hidden min-[500px]:flex bg-[#92B57A] border-2 border-[#1A1A1A] p-2.5 shadow-[4px_4px_0px_0px_rgba(26,26,26,1)] text-white"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <rect x="3" y="11" width="18" height="10" rx="2"></rect>
-                <circle cx="12" cy="5" r="2"></circle>
-                <path d="M12 7v4"></path>
-                <line x1="8" y1="16" x2="8.01" y2="16"></line>
-                <line x1="16" y1="16" x2="16.01" y2="16"></line>
-              </svg>
-            </motion.div>
-            <div>
-              <h2 className="font-display font-black uppercase text-2xl italic tracking-tighter">
-                AI ASSISTANT{" "}
-                <span className="text-[10px] not-italic opacity-30 ml-2 tracking-widest">
-                  {userEmail ||
-                    (isGuest ? "GUEST · resets on sign out" : "NOT_SIGNED_IN")}
-                </span>
-              </h2>
-            </div>
-          </div>
-          <div className="hidden sm:flex items-center gap-3">
-            <div className="px-3 py-1 bg-[#D1D1F7] border border-[#1A1A1A] rounded-full text-[8px] font-black uppercase tracking-widest">
-              v2.0_stable
-            </div>
-            <div className="w-3 h-3 rounded-full bg-[#92B57A] animate-pulse border border-[#1A1A1A]"></div>
-          </div>
-        </motion.div>
-
-        {/* Chat thread */}
+    <div className="flex h-screen w-full text-[#1A1A1A] overflow-hidden selection:bg-[#92B57A] selection:text-white">
+      {isSidebarOpen && (
         <div
-          ref={scrollRef}
-          className="flex-1 overflow-y-auto p-4 sm:p-10 space-y-10 scroll-smooth"
-        >
-          {!signedIn ? (
-            <div className="h-full flex flex-col items-center justify-center space-y-8 px-4">
-              <motion.div
-                initial={{ scale: 0.9, opacity: 0 }}
-                animate={{ scale: 1, opacity: 1 }}
-                className="font-display font-black text-2xl sm:text-5xl text-center uppercase max-w-xl tracking-tighter leading-none"
-              >
-                PLEASE <span className="text-[#92B57A]">SIGN IN</span> TO START
-                EXPLORING YOUR DOCUMENTS
-              </motion.div>
-              <motion.div
-                whileHover={{ scale: 1.05, rotate: -2 }}
-                whileTap={{ scale: 0.95 }}
-              >
-                <Link
-                  href="/login"
-                  className="bg-[#D1D1F7] text-[#1A1A1A] border-2 border-[#1A1A1A] font-black uppercase py-4 sm:py-5 px-8 sm:px-10 text-xs sm:text-sm tracking-widest hover:bg-[#92B57A] hover:text-white transition-all shadow-[8px_8px_0px_0px_rgba(26,26,26,1)] inline-block"
-                >
-                  Go to Login
-                </Link>
-              </motion.div>
-            </div>
-          ) : messages.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center opacity-10 pointer-events-none select-none px-4">
-              <motion.div
-                animate={{
-                  y: [0, -20, 0],
-                  rotate: [0, 5, -5, 0],
-                }}
-                transition={{ duration: 10, repeat: Infinity }}
-                className="font-display font-black text-3xl sm:text-7xl text-center uppercase tracking-tighter leading-none"
-              >
-                ASK ANYTHING
-                <br />
-                ABOUT YOUR DATA
-              </motion.div>
-            </div>
-          ) : (
-            <AnimatePresence mode="popLayout">
-              {messages.map((msg) => (
-                <motion.div
-                  key={msg.id}
-                  initial={{ y: 20, opacity: 0, scale: 0.95 }}
-                  animate={{ y: 0, opacity: 1, scale: 1 }}
-                  layout
-                  className={`w-full max-w-3xl flex flex-col ${
-                    msg.role === "user"
-                      ? "ml-auto items-end"
-                      : "mr-auto items-start"
-                  }`}
-                >
-                  <div className="text-[8px] font-black uppercase mb-2 opacity-40 tracking-[0.3em] px-1">
-                    {msg.role === "user" ? "LOCAL_USER" : "CORE_AI"}
-                  </div>
-                  {msg.role === "user" ? (
-                    <div className="bg-[#92B57A] text-white border-2 border-[#1A1A1A] px-4 sm:px-6 py-3 sm:py-4 font-bold shadow-[6px_6px_0px_0px_rgba(26,26,26,1)] text-sm sm:text-base">
-                      {msg.content}
-                    </div>
-                  ) : (
-                    <div className="w-full">
-                      <div className="bg-white text-[#1A1A1A] border-2 border-[#1A1A1A] px-4 sm:px-6 py-4 sm:py-5 font-medium shadow-[6px_6px_0px_0px_rgba(209,209,247,1)] whitespace-pre-wrap leading-relaxed text-sm sm:text-base">
-                        {msg.content ||
-                          (msg.isStreaming ? (
-                            <span className="flex items-center gap-2">
-                              <motion.span
-                                animate={{ opacity: [0.3, 1, 0.3] }}
-                                transition={{ duration: 1.5, repeat: Infinity }}
-                              >
-                                {loadingLabel}
-                              </motion.span>
-                            </span>
-                          ) : (
-                            ""
-                          ))}
-                        {msg.isStreaming && (
-                          <motion.span
-                            animate={{ opacity: [0, 1] }}
-                            transition={{
-                              duration: 0.5,
-                              repeat: Infinity,
-                              repeatType: "reverse",
-                            }}
-                            className="inline-block ml-1 font-black text-[#92B57A]"
-                          >
-                            _
-                          </motion.span>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </motion.div>
-              ))}
-            </AnimatePresence>
-          )}
-        </div>
+          onClick={() => setIsSidebarOpen(false)}
+          className="fixed inset-0 bg-black/40 z-40 lg:hidden"
+        />
+      )}
 
-        {/* Bottom input bar */}
-        <motion.div
-          initial={{ y: 100 }}
-          animate={{ y: 0 }}
-          className="shrink-0 p-4 sm:p-10 bg-white border-t-2 border-[#1A1A1A] relative z-10"
-        >
-          <form
-            onSubmit={handleSubmit}
-            className="flex items-stretch gap-4 w-full max-w-5xl mx-auto"
-          >
-            <input
-              type="file"
-              ref={fileInputRef}
-              onChange={handleFileUpload}
-              accept=".pdf,.doc,.docx"
-              className="hidden"
-            />
-            <motion.button
-              whileHover={{ scale: 1.05, backgroundColor: "#D1D1F7" }}
-              whileTap={{ scale: 0.95 }}
-              type="button"
+      {isSidebarOpen && (
+        <aside className="fixed lg:static z-50 w-[280px] h-full shrink-0 border-r-2 border-[#1A1A1A] flex flex-col bg-white">
+          <div className="bg-[#92B57A] border-b-2 border-[#1A1A1A] px-5 h-16 flex items-center gap-2.5 shrink-0">
+            <div className="w-4 h-4 bg-white border-2 border-[#1A1A1A]" />
+            <span className="font-display font-black uppercase text-xl tracking-tight">
+              Ragatouille
+            </span>
+          </div>
+
+          <nav className="flex flex-col shrink-0">
+            <button
+              onClick={startNewSession}
+              className={`${navRow} bg-[#D1D1F7] hover:bg-[#c3c3f3]`}
+            >
+              <span>✎ New chat</span>
+              <span className="text-lg leading-none">+</span>
+            </button>
+            <button
               onClick={() => {
-                if (!signedIn) {
-                  setShowAuthModal(true);
-                  return;
-                }
+                if (requireSignIn()) return;
+                setSection(section === "history" ? null : "history");
+                fetchSessions();
+              }}
+              className={`${navRow} ${section === "history" ? "bg-[#F9F8F3]" : "hover:bg-[#F9F8F3]"}`}
+            >
+              <span>◷ History</span>
+              <span className="font-mono text-[11px] opacity-60">
+                {sessions.length}
+              </span>
+            </button>
+            {section === "history" && (
+              <div className="bg-[#F9F8F3] border-b-2 border-[#1A1A1A] p-2 max-h-[260px] overflow-y-auto space-y-1">
+                {sessions.length === 0 ? (
+                  <div className="p-3 text-[12px] opacity-50 text-center">
+                    No past chats
+                  </div>
+                ) : (
+                  sessions.map((s) => (
+                    <button
+                      key={s.id}
+                      onClick={() => loadSession(s.id)}
+                      className={`w-full text-left px-3 py-2 rounded-md text-[13px] truncate border ${currentSessionId === s.id ? "bg-[#92B57A] text-white border-[#1A1A1A]" : "bg-white border-[#1A1A1A]/15 hover:border-[#1A1A1A]"}`}
+                    >
+                      {s.title}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+            <button
+              onClick={() =>
+                setSection(section === "settings" ? null : "settings")
+              }
+              className={`${navRow} ${section === "settings" ? "bg-[#F9F8F3]" : "hover:bg-[#F9F8F3]"}`}
+            >
+              <span>⚙ Settings</span>
+              <span className="text-[10px]">
+                {section === "settings" ? "▾" : "▸"}
+              </span>
+            </button>
+            {section === "settings" && (
+              <div className="bg-[#F9F8F3] border-b-2 border-[#1A1A1A] p-4 space-y-3 text-[12px]">
+                {[
+                  [
+                    "LLM engine",
+                    lastModel ?? engine.chatModels[0],
+                    lastModel
+                      ? "answered your last message"
+                      : `OpenRouter free, ${engine.chatModels.length - 1} fallbacks`,
+                  ],
+                  ["Embeddings", engine.embeddingModel, "1536 dims"],
+                  [
+                    "Chunking",
+                    `up to ${engine.chunkChars} chars`,
+                    "1-sentence overlap",
+                  ],
+                  ["Search", "Hybrid: full-text + vector", "fused with RRF"],
+                ].map(([label, value, note]) => (
+                  <div key={label}>
+                    <div className="font-mono text-[10px] uppercase tracking-wider opacity-50">
+                      {label}
+                    </div>
+                    <div className="font-semibold break-all">{value}</div>
+                    <div className="opacity-50">{note}</div>
+                  </div>
+                ))}
+                {isGuest && guestId && (
+                  <div>
+                    <div className="font-mono text-[10px] uppercase tracking-wider opacity-50">
+                      Guest ID
+                    </div>
+                    <div className="font-semibold font-mono">{guestId}</div>
+                    <div className="opacity-50">
+                      Only this ID sees your chats and documents. Deleted on
+                      sign out or after 24h idle.
+                    </div>
+                  </div>
+                )}
+                {!isGuest && userEmail && (
+                  <div className="pt-3 border-t border-[#1A1A1A]/20">
+                    <div className="font-mono text-[10px] uppercase tracking-wider opacity-50">
+                      Your OpenRouter key (optional)
+                    </div>
+                    <div className="mt-1 flex items-center justify-between gap-2">
+                      <span className="font-mono bg-black/5 px-2 py-0.5 rounded">
+                        {keyLast4 ? `sk-or-…${keyLast4}` : "Not set"}
+                      </span>
+                      <button
+                        onClick={openKeyModal}
+                        className="rounded-md bg-[#1A1A1A] text-white px-2.5 py-1 text-[11px] font-semibold hover:bg-[#92B57A]"
+                      >
+                        Edit
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+          </nav>
+
+          <div className="flex-1 min-h-0 flex flex-col">
+            <div className="flex items-center justify-between px-5 pt-4 pb-2 font-mono text-[10px] uppercase tracking-wider opacity-60">
+              <span>Indexed corpus</span>
+              <span>{totalChunks} chunks</span>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto px-3 pb-3 space-y-1.5">
+              {documents.length === 0 ? (
+                <div className="px-2 py-4 text-[12px] opacity-50">
+                  No documents yet. Use the 📎 button to add a PDF, Word or text
+                  file.
+                </div>
+              ) : (
+                documents.map((doc) => {
+                  const inScope = scope.includes(doc.source);
+                  return (
+                    <div
+                      key={doc.source}
+                      className={`rounded-md border px-2.5 py-2 ${inScope ? "border-[#1A1A1A] bg-[#D1D1F7]/40" : "border-[#1A1A1A]/15 bg-[#F9F8F3]"}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          onClick={() =>
+                            setScope((s) =>
+                              inScope
+                                ? s.filter((x) => x !== doc.source)
+                                : [...s, doc.source],
+                            )
+                          }
+                          className="min-w-0 flex items-center gap-2 text-left"
+                          title={
+                            inScope
+                              ? "Remove from question scope"
+                              : "Ask questions about this file only"
+                          }
+                        >
+                          <span
+                            className={`shrink-0 w-3.5 h-3.5 rounded-sm border border-[#1A1A1A] text-[9px] leading-none flex items-center justify-center ${inScope ? "bg-[#1A1A1A] text-white" : "bg-white"}`}
+                          >
+                            {inScope ? "✓" : ""}
+                          </span>
+                          <span className="truncate text-[13px] font-medium">
+                            {doc.source}
+                          </span>
+                        </button>
+                        <span className="font-mono text-[11px] opacity-50 shrink-0">
+                          {doc.chunkCount}
+                        </span>
+                      </div>
+                      <button
+                        onClick={() => buildGraph(doc.source)}
+                        disabled={graphLoading === doc.source}
+                        className="mt-1.5 ml-5 text-[11px] font-medium underline decoration-dotted underline-offset-2 opacity-70 hover:opacity-100 disabled:opacity-40"
+                        title="Counts which terms appear together in the same chunk. Not semantic, no AI/LLM."
+                      >
+                        {graphLoading === doc.source
+                          ? "Building…"
+                          : graphs[doc.source]
+                            ? "Open keyword graph"
+                            : "Build keyword graph"}{" "}
+                        <span className="opacity-60">(no AI)</span>
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          <div className="p-4 border-t-2 border-[#1A1A1A] space-y-3 shrink-0">
+            <div className="flex justify-between font-mono text-[10px] uppercase tracking-wider">
+              <span>
+                Storage ({storage.totalChunks}/{storage.maxChunks})
+              </span>
+              <span className="text-[#5f8a43]">{storage.percentage}%</span>
+            </div>
+            <div className="h-2 rounded-full border border-[#1A1A1A] bg-[#F9F8F3] overflow-hidden">
+              <div
+                className="h-full bg-[#92B57A]"
+                style={{ width: `${storage.percentage}%` }}
+              />
+            </div>
+            <button
+              onClick={() => {
+                if (requireSignIn()) return;
                 fileInputRef.current?.click();
               }}
-              disabled={isUploading || isStreaming}
-              className={`shrink-0 w-14 border-2 border-[#1A1A1A] flex items-center justify-center transition-all shadow-[4px_4px_0px_0px_rgba(26,26,26,1)] ${isUploading ? "bg-[#D1D1F7] animate-pulse" : "bg-white"}`}
-              title="Add document"
+              disabled={isUploading}
+              className="w-full rounded-md border-2 border-[#1A1A1A] bg-white py-2 text-[13px] font-semibold shadow-[3px_3px_0_0_#1A1A1A] hover:bg-[#D1D1F7] disabled:opacity-50"
             >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+              ⊕ Add document
+            </button>
+            <button
+              onClick={handleSignOut}
+              className="w-full text-[12px] font-semibold opacity-60 hover:opacity-100"
+            >
+              {signedIn ? "Sign out" : "Sign in"}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      <main className="flex-1 min-w-0 flex flex-col h-full bg-[#F9F8F3]">
+        <header className="h-16 border-b-2 border-[#1A1A1A] bg-white flex items-center justify-between gap-3 px-4 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              onClick={() => setIsSidebarOpen(!isSidebarOpen)}
+              className="w-9 h-9 rounded-md border-2 border-[#1A1A1A] flex items-center justify-center shadow-[2px_2px_0_0_#1A1A1A]"
+              title={isSidebarOpen ? "Close sidebar" : "Open sidebar"}
+            >
+              ☰
+            </button>
+            <button
+              onClick={() => {
+                setPanelTab("graph");
+                setPanelOpen(!(panelOpen && panelTab === "graph"));
+              }}
+              className={`rounded-full border px-3 py-1 text-[12px] font-medium ${panelOpen && panelTab === "graph" ? "border-[#1A1A1A] bg-[#D1D1F7]" : "border-[#1A1A1A]/30 bg-white hover:border-[#1A1A1A]"}`}
+            >
+              ✲ Graph
+            </button>
+            <button
+              onClick={() => {
+                setPanelTab("sources");
+                setPanelOpen(!(panelOpen && panelTab === "sources"));
+              }}
+              className={`rounded-full border px-3 py-1 text-[12px] font-medium ${panelOpen && panelTab === "sources" ? "border-[#1A1A1A] bg-[#D1D1F7]" : "border-[#1A1A1A]/30 bg-white hover:border-[#1A1A1A]"}`}
+            >
+              ▤ Sources ({panelCitations.length})
+            </button>
+          </div>
+          <div className="font-mono text-[10px] uppercase tracking-wider opacity-50 truncate">
+            {userEmail ||
+              (isGuest
+                ? `guest ${guestId ?? ""} · resets on sign out`
+                : "not signed in")}
+          </div>
+        </header>
+
+        <div ref={scrollRef} className="flex-1 overflow-y-auto">
+          <div className="max-w-3xl mx-auto px-4 sm:px-6 py-8 space-y-6">
+            {!signedIn ? (
+              <div className="py-24 text-center space-y-6">
+                <div className="font-display font-black text-3xl sm:text-5xl uppercase tracking-tight">
+                  Sign in to explore your documents
+                </div>
+                <Link
+                  href="/login"
+                  className="inline-block rounded-md bg-[#D1D1F7] border-2 border-[#1A1A1A] font-semibold py-3 px-8 shadow-[4px_4px_0_0_#1A1A1A]"
+                >
+                  Go to login
+                </Link>
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="py-20 text-center space-y-3">
+                <div className="font-display font-black text-4xl sm:text-6xl uppercase tracking-tight opacity-15">
+                  Ask anything
+                  <br />
+                  about your data
+                </div>
+                <p className="text-sm opacity-60">
+                  Add a document with 📎, tick files in the sidebar to scope
+                  your question, then ask.
+                </p>
+              </div>
+            ) : (
+              messages.map((msg) =>
+                msg.role === "user" ? (
+                  <div key={msg.id} className="flex flex-col items-end">
+                    <div className="font-mono text-[10px] uppercase tracking-wider opacity-50 mb-1.5">
+                      You · {time(msg.createdAt)}
+                    </div>
+                    <div className="max-w-[85%] rounded-xl border-2 border-[#1A1A1A] bg-white px-4 py-3 text-[15px] shadow-[3px_3px_0_0_#92B57A] whitespace-pre-wrap">
+                      {msg.content}
+                      {!!msg.scope?.length && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {msg.scope.map((s) => (
+                            <span
+                              key={s}
+                              className="rounded border border-[#1A1A1A]/30 bg-[#F9F8F3] px-1.5 py-px font-mono text-[11px]"
+                            >
+                              {s}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ) : msg.kind === "upload" ? (
+                  <div
+                    key={msg.id}
+                    className="rounded-xl border-2 border-[#1A1A1A] bg-white p-4 shadow-[4px_4px_0_0_#D1D1F7]"
+                  >
+                    <div className="flex items-center justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full ${msg.error ? "bg-[#B4442C]" : msg.isStreaming ? "bg-[#E0B341] animate-pulse" : "bg-[#92B57A]"}`}
+                        />
+                        <span className="font-semibold text-[14px] truncate">
+                          {msg.error
+                            ? (msg.errorTitle ??
+                              `Could not index ${msg.content}`)
+                            : msg.isStreaming
+                              ? `Indexing ${msg.content}…`
+                              : `Indexed ${msg.content}`}
+                        </span>
+                      </div>
+                      <span className="font-mono text-[10px] opacity-50 shrink-0">
+                        {time(msg.createdAt)}
+                      </span>
+                    </div>
+                    <PipelineSteps
+                      title="Ingestion pipeline"
+                      order={msg.stepOrder ?? UPLOAD_STEPS}
+                      steps={msg.steps ?? {}}
+                      weights={UPLOAD_WEIGHTS}
+                      running={!!msg.isStreaming}
+                    />
+                    {!msg.isStreaming && !msg.error && (
+                      <div className="mt-3 flex flex-wrap gap-2 text-[12px]">
+                        <span className="opacity-60 self-center">
+                          Added to your question scope.
+                        </span>
+                        <button
+                          onClick={() => buildGraph(msg.content)}
+                          className="rounded-md border border-[#1A1A1A]/30 px-2.5 py-1 font-medium hover:border-[#1A1A1A]"
+                        >
+                          ✲ Build keyword graph (no AI)
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                ) : msg.kind === "graph" ? (
+                  <button
+                    key={msg.id}
+                    onClick={() => openGraph(msg.graphSource!)}
+                    className="w-full text-left rounded-xl border-2 border-[#1A1A1A] bg-white p-4 shadow-[4px_4px_0_0_#D1D1F7] hover:-translate-y-0.5 transition-transform flex items-center gap-4"
+                  >
+                    <div className="w-12 h-12 shrink-0 rounded-lg border-2 border-[#1A1A1A] bg-[#D1D1F7] flex items-center justify-center text-xl">
+                      ✲
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold text-[14px] truncate">
+                        Keyword graph · {msg.graphSource}
+                      </div>
+                      <div className="text-[12px] opacity-60">
+                        {graphs[msg.graphSource!]
+                          ? `${graphs[msg.graphSource!]!.nodes.length} terms · ${graphs[msg.graphSource!]!.edges.length} links · `
+                          : ""}
+                        co-occurrence, not semantic, no AI/LLM
+                      </div>
+                    </div>
+                    <span className="shrink-0 rounded-md border border-[#1A1A1A] px-2.5 py-1 text-[12px] font-semibold">
+                      Open ↗
+                    </span>
+                  </button>
+                ) : (
+                  <div
+                    key={msg.id}
+                    className="rounded-xl border-2 border-[#1A1A1A] bg-white p-4 sm:p-5 shadow-[4px_4px_0_0_#D1D1F7]"
+                  >
+                    <div className="flex items-center justify-between gap-3 mb-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full ${msg.error ? "bg-[#B4442C]" : msg.isStreaming ? "bg-[#E0B341] animate-pulse" : "bg-[#92B57A]"}`}
+                        />
+                        <span className="font-semibold text-[14px]">
+                          Ragatouille
+                        </span>
+                        {msg.model && (
+                          <span className="font-mono text-[10px] opacity-50 truncate">
+                            {shortModel(msg.model)}
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[10px] opacity-50 shrink-0">
+                        {time(msg.createdAt)}
+                      </span>
+                    </div>
+                    {msg.stepOrder && (
+                      <div className="mb-4">
+                        <PipelineSteps
+                          title="Retrieval pipeline"
+                          order={msg.stepOrder}
+                          steps={msg.steps ?? {}}
+                          running={!!msg.isStreaming && !msg.content}
+                        />
+                      </div>
+                    )}
+                    {msg.content ? (
+                      <MessageBody
+                        content={msg.content}
+                        citations={msg.citations}
+                        onCite={(n) => openSources(msg.id, n)}
+                      />
+                    ) : (
+                      msg.isStreaming && (
+                        <div className="text-sm opacity-50 animate-pulse">
+                          Working…
+                        </div>
+                      )
+                    )}
+                    {msg.limitOnChat && !msg.isStreaming && (
+                      <div className="mt-3">
+                        {isGuest ? (
+                          <Link
+                            href="/signup"
+                            className="inline-block rounded-md border-2 border-[#1A1A1A] bg-[#D1D1F7] px-3 py-1.5 text-[13px] font-semibold"
+                          >
+                            Sign up to use your own OpenRouter key →
+                          </Link>
+                        ) : (
+                          <button
+                            onClick={openKeyModal}
+                            className="rounded-md border-2 border-[#1A1A1A] bg-[#D1D1F7] px-3 py-1.5 text-[13px] font-semibold"
+                          >
+                            Add your OpenRouter key →
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {!msg.isStreaming && msg.content && !msg.error && (
+                      <div className="mt-4 pt-3 border-t border-[#1A1A1A]/10 flex flex-wrap items-center gap-2">
+                        {!!msg.citations?.length && (
+                          <button
+                            onClick={() => openSources(msg.id, null)}
+                            className="rounded-md border border-[#1A1A1A]/30 px-2.5 py-1 text-[12px] font-medium hover:border-[#1A1A1A]"
+                          >
+                            ▤ {msg.citations.length} sources
+                          </button>
+                        )}
+                        <button
+                          onClick={() =>
+                            navigator.clipboard.writeText(msg.content)
+                          }
+                          className="rounded-md border border-[#1A1A1A]/30 px-2.5 py-1 text-[12px] font-medium hover:border-[#1A1A1A]"
+                        >
+                          Copy answer
+                        </button>
+                        {!!msg.citations?.length && msg.id === lastCitedId && (
+                          <span className="font-mono text-[10px] opacity-50">
+                            Click a citation to inspect its passage
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ),
+              )
+            )}
+          </div>
+        </div>
+
+        <div className="shrink-0 border-t-2 border-[#1A1A1A] bg-white px-4 sm:px-6 pt-3 pb-4">
+          <div className="max-w-3xl mx-auto">
+            <div className="flex flex-wrap items-center gap-1.5 mb-2 min-h-[26px]">
+              <span className="font-mono text-[10px] uppercase tracking-wider opacity-50 mr-1">
+                Scope:
+              </span>
+              {scope.length === 0 ? (
+                <span className="text-[12px] opacity-50">
+                  all your documents
+                </span>
+              ) : (
+                scope.map((s) => (
+                  <span
+                    key={s}
+                    className="flex items-center gap-1 rounded border border-[#1A1A1A]/40 bg-[#F9F8F3] pl-2 pr-1 py-0.5 font-mono text-[11px]"
+                  >
+                    {s}
+                    <button
+                      onClick={() => setScope(scope.filter((x) => x !== s))}
+                      className="px-1 opacity-60 hover:opacity-100"
+                      title="Remove from scope"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))
+              )}
+            </div>
+            <form onSubmit={handleSubmit} className="flex items-stretch gap-2">
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleFileUpload}
+                accept=".pdf,.doc,.docx,.txt,.md"
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  if (requireSignIn()) return;
+                  fileInputRef.current?.click();
+                }}
+                disabled={isUploading || isStreaming}
+                className={`shrink-0 w-12 rounded-md border-2 border-[#1A1A1A] flex items-center justify-center shadow-[2px_2px_0_0_#1A1A1A] ${isUploading ? "bg-[#D1D1F7] animate-pulse" : "bg-white hover:bg-[#F9F8F3]"}`}
+                title="Add document"
               >
-                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
-              </svg>
-            </motion.button>
-            <div className="flex-1 relative">
+                📎
+              </button>
               <input
                 type="text"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
-                disabled={isStreaming || isUploading || !signedIn}
-                className="w-full h-full bg-[#F9F8F3] border-2 border-[#1A1A1A] px-6 py-4 focus:outline-none focus:ring-0 font-bold placeholder:opacity-30 disabled:opacity-50 transition-all text-sm uppercase tracking-tight"
+                disabled={isStreaming || !signedIn}
+                className="flex-1 min-w-0 rounded-md bg-[#F9F8F3] border-2 border-[#1A1A1A] px-4 py-3 text-[15px] focus:outline-none focus:bg-white disabled:opacity-50"
                 placeholder={
                   !signedIn
-                    ? "SYSTEM_LOCKED_PLEASE_LOGIN"
-                    : isUploading
-                      ? "UPLOADING_VECTORS..."
-                      : isStreaming
-                        ? "CORE_PROCESSING..."
-                        : "ENTER_QUERY_"
+                    ? "Sign in to ask questions"
+                    : isStreaming
+                      ? "Working on it…"
+                      : scope.length
+                        ? `Ask about ${scope.length === 1 ? scope[0] : `${scope.length} documents`}…`
+                        : "Ask anything about your documents…"
                 }
               />
-              <div className="absolute top-0 right-0 h-full flex items-center pr-4 pointer-events-none opacity-10">
-                <span className="font-black text-xs uppercase tracking-widest">
-                  CMD+ENTER
-                </span>
-              </div>
-            </div>
-            <motion.button
-              whileHover={{
-                scale: 1.05,
-                x: 2,
-                y: 2,
-                boxShadow: "0px 0px 0px 0px rgba(26,26,26,1)",
-              }}
-              whileTap={{ scale: 0.95 }}
-              type="submit"
-              disabled={isStreaming || !input.trim()}
-              className="shrink-0 w-14 bg-[#92B57A] border-2 border-[#1A1A1A] flex items-center justify-center text-white disabled:opacity-50 transition-all shadow-[4px_4px_0px_0px_rgba(26,26,26,1)]"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                width="20"
-                height="20"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
+              <button
+                type="submit"
+                disabled={isStreaming || !input.trim()}
+                className="shrink-0 rounded-md bg-[#8B2E1F] border-2 border-[#1A1A1A] px-4 sm:px-5 font-semibold text-white shadow-[2px_2px_0_0_#1A1A1A] disabled:opacity-40 hover:bg-[#a33724]"
               >
-                <path d="M5 12h14" />
-                <path d="m12 5 7 7-7 7" />
-              </svg>
-            </motion.button>
-          </form>
-          <div className="mt-6 flex items-center justify-center gap-6">
-            <div className="text-[8px] font-black tracking-[0.3em] uppercase opacity-20">
-              RAG_CORE_V2.0
-            </div>
-            <div className="text-[8px] font-black tracking-[0.3em] uppercase opacity-20">
-              ENC_STORAGE_ENABLED
-            </div>
-            <div className="text-[8px] font-black tracking-[0.3em] uppercase opacity-20">
-              MODEL_GPT_4O_MINI
+                Ask →
+              </button>
+            </form>
+            <div className="mt-2 text-center font-mono text-[10px] uppercase tracking-wider opacity-40">
+              model: {shortModel(lastModel ?? engine.chatModels[0])} · embed:{" "}
+              {shortModel(engine.embeddingModel)}
             </div>
           </div>
-        </motion.div>
-      </div>
+        </div>
+      </main>
 
-      {/* AUTH MODAL */}
-      <AnimatePresence>
-        {showAuthModal && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
+      {panelOpen && (
+        <SidePanel
+          tab={panelTab}
+          setTab={setPanelTab}
+          citations={panelCitations}
+          highlighted={sourcesMessage?.id === sourcesFor ? highlighted : null}
+          graph={graphSource ? (graphs[graphSource] ?? null) : null}
+          graphLoading={!!graphLoading && graphLoading === graphSource}
+          maximized={maximized}
+          setMaximized={setMaximized}
+          onClose={() => {
+            setPanelOpen(false);
+            setMaximized(false);
+          }}
+        />
+      )}
+
+      {showAuthModal && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div
+            onClick={() => setShowAuthModal(false)}
+            className="absolute inset-0 bg-black/50"
+          />
+          <div className="relative w-full max-w-md rounded-xl border-2 border-[#1A1A1A] bg-white p-8 shadow-[8px_8px_0_0_#1A1A1A] text-center space-y-5">
+            <button
               onClick={() => setShowAuthModal(false)}
-              className="absolute inset-0 bg-black/50 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0, y: 20 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.9, opacity: 0, y: 20 }}
-              className="bg-white border-4 border-[#1A1A1A] p-8 sm:p-12 max-w-md w-full relative z-[101] shadow-[12px_12px_0px_0px_rgba(26,26,26,1)]"
+              className="absolute top-3 right-4 text-2xl"
             >
-              <button
-                onClick={() => setShowAuthModal(false)}
-                className="absolute top-4 right-4 text-2xl font-black hover:text-[#92B57A] transition-colors"
-              >
-                ×
-              </button>
-              <div className="text-center space-y-6">
-                <div className="w-16 h-16 bg-[#D1D1F7] border-2 border-[#1A1A1A] mx-auto flex items-center justify-center">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="32"
-                    height="32"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="3"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <rect x="3" y="11" width="18" height="10" rx="2"></rect>
-                    <circle cx="12" cy="5" r="2"></circle>
-                    <path d="M12 7v4"></path>
-                  </svg>
-                </div>
-                <h3 className="font-display font-black text-3xl uppercase tracking-tighter leading-none">
-                  ACCESS <span className="text-[#92B57A]">RESTRICTED</span>
-                </h3>
-                <p className="font-bold text-sm uppercase tracking-widest opacity-60 leading-relaxed">
-                  Please sign in to your account to access history, documents,
-                  and start new chat sessions.
-                </p>
-                <div className="pt-4 space-y-4">
-                  <Link
-                    href="/login"
-                    className="block w-full bg-[#1A1A1A] text-white font-black uppercase py-4 tracking-widest text-xs hover:bg-[#92B57A] transition-all shadow-[4px_4px_0px_0px_rgba(146,181,122,1)]"
-                  >
-                    Go to Login
-                  </Link>
-                  <button
-                    onClick={async () => {
-                      const error = await startGuestSession();
-                      if (error) alert(error);
-                    }}
-                    className="block w-full font-black uppercase py-2 tracking-widest text-[10px] opacity-40 hover:opacity-100 transition-all"
-                  >
-                    Continue as Guest
-                  </button>
-                </div>
-              </div>
-            </motion.div>
+              ×
+            </button>
+            <h3 className="font-display font-black text-2xl uppercase">
+              Sign in to continue
+            </h3>
+            <p className="text-sm opacity-70">
+              Your chats and documents are private to your account. Sign in, or
+              continue as a guest with your own temporary ID.
+            </p>
+            <Link
+              href="/login"
+              className="block rounded-md bg-[#1A1A1A] text-white font-semibold py-3 hover:bg-[#92B57A]"
+            >
+              Go to login
+            </Link>
+            <button
+              onClick={async () => {
+                const error = await startGuestSession();
+                if (error) alert(error);
+              }}
+              className="text-sm font-semibold opacity-60 hover:opacity-100"
+            >
+              Continue as guest
+            </button>
           </div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
 
-      {/* API KEY MODAL */}
-      <AnimatePresence>
-        {showApiKeyModal && (
-          <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
+      {showApiKeyModal && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center p-4">
+          <div
+            onClick={() => setShowApiKeyModal(false)}
+            className="absolute inset-0 bg-black/50"
+          />
+          <div className="relative w-full max-w-md rounded-xl border-2 border-[#1A1A1A] bg-white p-8 shadow-[8px_8px_0_0_#1A1A1A] space-y-4">
+            <button
               onClick={() => setShowApiKeyModal(false)}
-              className="absolute inset-0 bg-black/50 backdrop-blur-sm"
-            />
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0, y: 20 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.9, opacity: 0, y: 20 }}
-              className="bg-white border-4 border-[#1A1A1A] p-8 sm:p-12 max-w-md w-full relative z-[101] shadow-[12px_12px_0px_0px_rgba(26,26,26,1)]"
+              className="absolute top-3 right-4 text-2xl"
             >
-              <button
-                onClick={() => setShowApiKeyModal(false)}
-                className="absolute top-4 right-4 text-2xl font-black hover:text-[#92B57A] transition-colors"
+              ×
+            </button>
+            <h3 className="font-display font-black text-2xl uppercase">
+              Your OpenRouter key
+            </h3>
+            <p className="text-sm opacity-70">
+              Ragatouille chats through OpenRouter&apos;s free models on a
+              shared quota. Add your own OpenRouter key and your chats use your
+              quota instead, so the shared free limit no longer affects you.
+              Only OpenRouter keys (<span className="font-mono">sk-or-…</span>)
+              are accepted. Get one at{" "}
+              <a
+                href="https://openrouter.ai/settings/keys"
+                target="_blank"
+                rel="noreferrer"
+                className="underline"
               >
-                ×
-              </button>
-              <div className="text-center space-y-6">
-                <div className="w-16 h-16 bg-[#F9F8F3] border-2 border-[#1A1A1A] mx-auto flex items-center justify-center">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    width="32"
-                    height="32"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="3"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"></path>
-                    <circle
-                      cx="16.5"
-                      cy="7.5"
-                      r=".5"
-                      fill="currentColor"
-                    ></circle>
-                  </svg>
-                </div>
-                <h3 className="font-display font-black text-3xl uppercase tracking-tighter leading-none">
-                  API KEY <span className="text-[#92B57A]">REQUIRED</span>
-                </h3>
-                <p className="font-bold text-sm uppercase tracking-widest opacity-60 leading-relaxed">
-                  Please enter your OpenAI API Key to continue. Your key is
-                  stored securely in your profile and used for AI features.
-                </p>
-                <div className="pt-4 space-y-4">
-                  <input
-                    type="password"
-                    placeholder="sk-..."
-                    value={tempApiKey}
-                    onChange={(e) => setTempApiKey(e.target.value)}
-                    className="w-full bg-[#F9F8F3] border-2 border-[#1A1A1A] px-6 py-4 focus:outline-none focus:ring-0 font-bold placeholder:opacity-30 transition-all text-sm uppercase tracking-tight"
-                  />
-                  <button
-                    onClick={saveApiKey}
-                    className="block w-full bg-[#1A1A1A] text-white font-black uppercase py-4 tracking-widest text-xs hover:bg-[#92B57A] transition-all shadow-[4px_4px_0px_0px_rgba(146,181,122,1)]"
-                  >
-                    Save Key
-                  </button>
-                </div>
+                openrouter.ai/settings/keys
+              </a>
+              . Leave it empty and save to remove it.
+            </p>
+            <input
+              type="password"
+              placeholder="sk-or-v1-..."
+              value={tempApiKey}
+              onChange={(e) => {
+                setTempApiKey(e.target.value);
+                setKeyError(null);
+              }}
+              className="w-full rounded-md bg-[#F9F8F3] border-2 border-[#1A1A1A] px-4 py-3 font-mono text-sm focus:outline-none"
+            />
+            {keyError && (
+              <div className="rounded-md border border-[#B4442C]/40 bg-[#B4442C]/5 px-3 py-2 text-[13px]">
+                {keyError}
               </div>
-            </motion.div>
+            )}
+            <button
+              onClick={saveApiKey}
+              disabled={savingKey}
+              className="w-full rounded-md bg-[#1A1A1A] text-white font-semibold py-3 hover:bg-[#92B57A] disabled:opacity-50"
+            >
+              {savingKey ? "Checking key with OpenRouter…" : "Save"}
+            </button>
           </div>
-        )}
-      </AnimatePresence>
+        </div>
+      )}
     </div>
   );
 }

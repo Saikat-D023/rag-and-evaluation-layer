@@ -13,7 +13,7 @@ const spaceGrotesk = Space_Grotesk({
 });
 
 export const metadata: Metadata = {
-  title: "RAG Explorer",
+  title: "Ragatouille",
   description: "RAG with evaluation pipeline",
 };
 

@@ -1,290 +1,152 @@
-# RAG with Evaluation Layer
+# Ragatouille
 
-A scalable **Retrieval-Augmented Generation (RAG)** system built as a Turborepo monorepo. It ingests documents, stores semantic embeddings in Supabase, retrieves relevant context via hybrid search, and generates grounded LLM answers — complete with automated faithfulness evaluation and a streaming web API.
+Multi-tenant RAG app with a built-in evaluation layer. Upload PDF, Word or text files, then chat with them. Every answer shows how it was found (keyword search, meaning search, rank fusion) and cites the exact passages it used.
 
----
+**Live:** https://rag-and-evaluation-layer-web.vercel.app/
 
 ## Features
 
-- **Document Ingestion** — Chunk large documents and store them with vector embeddings in Supabase (PostgreSQL + pgvector)
-- **Hybrid Search** — Combines dense semantic search (pgvector cosine similarity) with sparse keyword matching (TF-IDF BM25) for best-of-both retrieval
-- **LLM-Powered Answers** — Uses GPT-4o-mini to generate context-grounded responses from retrieved chunks
-- **Streaming Web API** — Streams answers in real-time via Next.js App Router, with citation metadata prepended
-- **Automated Evaluation** — LLM-as-a-Judge pipeline scores answer faithfulness (0–1) against a golden Q&A dataset and persists metrics to Supabase
-- **Monorepo Architecture** — Clean separation of core logic, scripts, and web app via Turborepo
+- **Hybrid retrieval:** Postgres full-text search and pgvector similarity run in parallel over every chunk, then merge with Reciprocal Rank Fusion (k=60).
+- **Visible pipeline:** uploads show each step (extract, chunk, embed, save) with progress, and answers show each search step with real counts and timings.
+- **Inline citations:** answers cite `[1]`, `[2]`. Clicking a citation opens the Sources panel with the passage, its similarity score, and which search found it.
+- **Question scope:** tick files to ask about only those documents. A new upload is added to the scope automatically.
+- **Keyword graph:** a term co-occurrence graph for any document. It is not semantic and uses no AI or LLM. It opens in a side panel that can be maximized.
+- **Private by default:** every query is scoped to the signed-in user. Guests get their own temporary ID, and their data is deleted on sign-out or after 24 h idle.
+- **Bring your own key:** chat runs on OpenRouter's free models. Users can add their own OpenRouter key to use their own quota.
+- **Evaluation:** a FreshStack-style nugget eval compares vector-only and hybrid retrieval and scores answer faithfulness with an LLM judge.
 
----
+## Architecture
 
-## 🎬 Demo
+![One query, end to end](apps/web/public/architecture.png)
 
-**🌐 Live Application:** [https://rag-and-evaluation-layer-web.vercel.app/](https://rag-and-evaluation-layer-web.vercel.app/)
+1. **Answering:** the question goes to keyword search and meaning search at the same time. RRF merges the two rankings, and the top 3 chunks go to the model, which answers with citations.
+2. **Eval:** each reference answer is split into facts ("nuggets"). An LLM judge checks which retrieved chunk supports which fact, using exactly the chunks the model saw. That produces coverage, α-nDCG, answer-fact recall and faithfulness.
 
----
+The same page is in the app at `/docs`.
 
-## 🗂️ Project Structure
-
-```
-.
-├── packages/
-│   └── rag-core/
-│       ├── index.ts        # Core RAG engine (chunking, embeddings, retrieval, generation)
-│       └── supabase.ts     # Supabase client initialization
-├── scripts/
-│   ├── ingest.ts           # Document ingestion pipeline
-│   ├── test-query.ts       # Semantic search debug script
-│   ├── chat.ts             # Interactive terminal chatbot
-│   └── run-eval.ts         # Automated faithfulness evaluator
-├── apps/
-│   └── web/
-│       └── app/api/
-│           ├── chat/route.ts    # Streaming chat API endpoint
-│           └── ingest/route.ts  # Web-triggered ingestion endpoint
-└── data/
-    ├── raw/                # Source documents for ingestion
-    └── golden-dataset/     # Q&A pairs for evaluation (qa-pairs.json)
-```
-
----
-
-## Core Engine (`packages/rag-core/index.ts`)
-
-The heart of the system — all RAG business logic lives here as reusable, exported functions.
-
-| Function | Description |
+| Part | Model / tech |
 |---|---|
-| `chunkText` | Splits raw text into smaller chunks (default: 500 chars) |
-| `processTextIntoChunks` | Wraps `chunkText` and attaches source metadata |
-| `generateEmbeddings` | Calls OpenAI `text-embedding-3-small` to produce vector embeddings |
-| `syncChunksWithEmbeddings` | Orchestrates chunking + embedding + Supabase upsert |
-| `retrieveRelevantChunks` | Pure vector search via Supabase RPC (`match_documents`) |
-| `retrieveHybrid` | Semantic search + BM25 re-ranking for best retrieval quality |
-| `generateAnswer` | End-to-end: retrieves top 2 chunks, prompts GPT-4o-mini for a grounded answer |
+| Embeddings | OpenAI `text-embedding-3-small` (1536 dims), server key only |
+| Chat | OpenRouter free models (`nvidia/nemotron-3.5-super-vl:free` + 2 fallbacks), or the user's own OpenRouter key |
+| Eval answers / judge | `gpt-4o-mini` / `gpt-4o` |
+| Storage and search | Supabase Postgres + pgvector (HNSW cosine) + generated `tsvector` (GIN) |
+| App | Next.js App Router, Drizzle ORM, Supabase Auth, Turborepo |
 
----
+## Metrics
 
-## Getting Started
+All numbers below were measured. The full methodology and reproduce commands are in [docs/RESULTS.md](docs/RESULTS.md), and every eval run is in [docs/evals/](docs/evals/).
 
-### Prerequisites
+### Retrieval and answer quality
 
-- Node.js 18+
-- A [Supabase](https://supabase.com) project with `pgvector` enabled
-- An OpenAI API key
+Setup: 33 test cases on the sample document (20 single-fact, 5 multi-fact, 5 out-of-scope, 3 follow-ups), ranked over a 444-chunk corpus with 437 distractor chunks. The judge is `gpt-4o`. Run: `EVAL_LABEL=<label> pnpm evaluate`.
 
-### Environment Variables
+| Metric | Vector only | Hybrid (RRF) |
+|---|---|---|
+| Coverage@5 (facts found in top 5) | 0.982 | **1.000** |
+| Recall@5 | 0.935 | **0.952** |
+| α-nDCG@10 (ranking quality, repeats penalized) | 0.942 | **0.960** |
+| Correctness (answerable) | 82.1% (23/28) | **85.7%** (24/28) |
+| Faithfulness (claims backed by the retrieved chunks) | 68.8% (22/32) | **75.0%** (24/32) |
+| False refusals | 0% | 0% |
+| Retrieve + answer p50 / p95 | 2.6 s / 6.3 s | 2.7 s / 5.7 s |
 
-Create a `.env` file at the repo root (or within the relevant package):
+Source: `docs/evals/step5-judge-audit.md`. Differences under about 3 cases (~10 points) are within run-to-run noise.
+
+How the pipeline improved, step by step (same 33 cases):
+
+| Change | Retrieval hit | Multi-fact complete | Correctness | Faithfulness |
+|---|---|---|---|---|
+| Baseline, judged through the live API | 96.4% | 40.0% | 92.9%* | 60.6% |
+| 1. Answer and judge share one retrieval | 96.4% | 40.0% | 78.6% | 68.8% |
+| 2. Sentence/paragraph chunking, 1-sentence overlap | 96.4% | 100%† | 78.6% | 77.4% |
+| 3. Hybrid: vector + full-text with RRF | **100%** | 80.0% | 82.1% | 71.9% |
+
+\* Graded by a different judge through the live API, so it can't be compared directly with the later rows. † After rechunking, most multi-fact cases fit inside one chunk, so this row measures something slightly different.
+
+Known weak spot: out-of-scope refusal is 20% (1/5). This comes from the answer prompt, not retrieval.
+
+### Database at scale
+
+A local copy of the production schema with 50,000 real embedded chunks across 100 workspaces of Zipf-distributed size, 500 held-out queries. Source: `docs/benchmarks/`.
+
+| Metric | Result |
+|---|---|
+| Vector search p50, large workspaces (1.9k–9.7k chunks) | 1.3 ms |
+| Vector search p50, small workspaces (~100 chunks) | 11.7 ms |
+| Vector search p95, all workspaces | 16.9 ms |
+| Recall@3 vs exact search | 100% |
+| Live production search round trip p50 / p95 | 226 ms / 399 ms |
+
+### Live pipeline timings
+
+One local run against the hosted Supabase project. These are single observations, not a benchmark.
+
+| Step | Time |
+|---|---|
+| Embed 2 chunks (upload) | 0.8 s |
+| Save chunks | 1.0 s |
+| Keyword search | 0.2–0.5 s |
+| Meaning search (embed question + vector search) | 1.4–1.9 s |
+| RRF merge | < 1 ms |
+| Model time to first token | 3.7–4.7 s |
+
+### Security
+
+Measured with `pnpm security-probe` against the live project, using the public browser key the way any visitor could.
+
+| Metric | Before | After |
+|---|---|---|
+| Rows readable with the public key | 29 | **0** |
+| Search functions callable with the public key | 2 of 2 | **0 of 2** |
+| Tables with row-level security | 0 of 6 | **6 of 6** |
+
+## Getting started
+
+Requirements: Node 18+, pnpm 9, and a Supabase project with `pgvector` enabled.
+
+```bash
+pnpm install
+cd apps/web && pnpm exec drizzle-kit migrate && cd ../..
+pnpm dev                     # http://localhost:3000
+```
+
+Put these in `.env` at the repo root and in `apps/web/.env.local`:
 
 ```env
-OPENAI_API_KEY=your_openai_key
-SUPABASE_URL=your_supabase_url
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
+OPENAI_API_KEY=              # embeddings only
+OPENROUTER_API_KEY=          # shared key for the free chat models
+SUPABASE_URL=                # or NEXT_PUBLIC_SUPABASE_URL
+NEXT_PUBLIC_SUPABASE_URL=
+NEXT_PUBLIC_SUPABASE_ANON_KEY=
+SUPABASE_SERVICE_ROLE_KEY=
+DATABASE_URL=                # Postgres connection string for Drizzle
+CRON_SECRET=                 # protects the daily guest-cleanup cron
 ```
 
-### Install Dependencies
-
-```bash
-npm install
-```
-
-## Database & ORM
-
-The project uses **Drizzle ORM** for type-safe database operations:
-
-- **Schema:** Defined in `apps/web/db/schema.ts`
-- **Tables:**
-  - `profiles` — User profiles created on signup with full name and metadata
-  - `chatSessions` — Stores conversation sessions linked to users
-  - `chatMessages` — Stores individual messages within sessions
-  - `documents` — Stores RAG document chunks with embeddings (from rag-core)
-  - `evaluation_runs` — Stores evaluation metrics from faithfulness scoring
-
-Database queries use Drizzle's builder API:
-```typescript
-// Example: Verify session ownership
-const [session] = await db
-  .select()
-  .from(chatSessions)
-  .where(and(eq(chatSessions.id, sessionId), eq(chatSessions.userId, userId)))
-  .limit(1);
-```
-
-### Supabase Schema
-
-Your Supabase database needs the following setup:
-
-1. **Tables** (managed via Drizzle migrations):
-   - `profiles` — User account data
-   - `chatSessions` — Conversation sessions
-   - `chatMessages` — Messages in sessions
-   - `documents` — Document chunks with embeddings
-   - `evaluation_runs` — Evaluation metrics
-
-2. **RPC Function:** `match_documents` for vector similarity search (uses `pgvector`)
-
-3. **Extensions:** `pgvector` must be enabled on your Supabase project
-
-> Refer to your Supabase migration files for the exact schema.
-
----
-
-## Environment Configuration
-
-The system automatically loads environment variables from `.env.local` or `.env` files by searching up to 5 directory levels:
-
-```bash
-NEXT_PUBLIC_SUPABASE_URL=your_supabase_url
-SUPABASE_SERVICE_ROLE_KEY=your_supabase_service_role_key
-OPENAI_API_KEY=your_openai_key
-```
-
-The environment loading includes improved logging to help debug configuration issues.
-
----
-
-## Ingesting Documents
-
-Place raw `.txt` files in `data/raw/`, then run:
-
-```bash
-npx ts-node scripts/ingest.ts
-```
-
-This chunks the text, generates OpenAI embeddings for each chunk, and upserts everything to Supabase.
-
----
-
-## Testing Retrieval
-
-To verify your vector search is returning relevant results without invoking the LLM:
-
-```bash
-npx ts-node scripts/test-query.ts
-```
-
-Prints raw retrieved chunks and their cosine similarity scores for a test query.
-
----
-
-## Terminal Chatbot
-
-Run a full end-to-end RAG chatbot in your terminal:
-
-```bash
-npx ts-node scripts/chat.ts
-```
-
-Type any question and receive a hybrid-search-grounded answer from GPT-4o-mini. Type `exit` to quit.
-
----
-
-## Running Evaluations
-
-Measure your system's faithfulness against a golden dataset:
-
-```bash
-npx ts-node scripts/run-eval.ts
-```
-
-For each Q&A pair in `data/golden-dataset/qa-pairs.json`, this script:
-1. Runs the full retrieval + generation pipeline
-2. Measures latency
-3. Uses a second LLM call to score faithfulness (0 = hallucination, 1 = fully grounded)
-4. Saves aggregated metrics to the `evaluation_runs` table in Supabase
-
-### Golden Dataset Format
-
-```json
-[
-  {
-    "question": "What is retrieval-augmented generation?",
-    "expected_answer": "RAG is a technique that..."
-  }
-]
-```
-
----
-
-## Web API & Authentication
-
-Start the Next.js web app:
-
-```bash
-cd apps/web
-npm run dev
-```
-
-### Authentication
-
-The system uses Supabase for authentication with **auto-confirmed signups**:
-- New users sign up via `/signup` endpoint with email and password
-- Users are automatically confirmed without email verification
-- User profiles are created in the `profiles` table with their metadata
-- Sessions are managed securely with Supabase Auth and Drizzle ORM
-
-**Sign-up Endpoint:** `POST /api/(auth)/signup`
-```json
-{
-  "email": "user@example.com",
-  "password": "secure_password",
-  "fullName": "User Name"
-}
-```
-
-### `POST /api/chat`
-
-Streams a RAG-generated answer to the client in real-time. Requires authenticated session.
-
-**Request body:**
-```json
-{
-  "messages": [
-    { "role": "user", "content": "What is RAG?" }
-  ],
-  "sessionId": "optional-session-id"
-}
-```
-
-**Response:** A `ReadableStream` with citation metadata (source files, chunk IDs) prepended, followed by the streamed answer text. Sessions are persisted to the `chatSessions` and `chatMessages` tables.
-
-### `POST /api/ingest`
-
-Ingest new knowledge directly from the web UI.
-
-**Request body:**
-```json
-{
-  "text": "Your raw document content here...",
-  "filename": "my-document.txt"
-}
-```
-
----
-
-## Tech Stack
-
-| Layer | Technology |
+| Command | What it does |
 |---|---|
-| Monorepo | [Turborepo](https://turbo.build) |
-| Web Framework | [Next.js](https://nextjs.org) (App Router) |
-| Database | [Supabase](https://supabase.com) (PostgreSQL + pgvector) |
-| Embeddings | OpenAI `text-embedding-3-small` |
-| LLM | OpenAI `gpt-4o-mini` |
-| Keyword Search | `wink-bm25-text-search` (TF-IDF BM25) |
-| Language | TypeScript |
+| `pnpm dev` / `pnpm build` | Run or build the web app |
+| `pnpm typecheck` / `pnpm lint` | Type and lint checks (CI runs both plus build) |
+| `EVAL_LABEL=<label> pnpm evaluate` | Run the eval and write `docs/evals/<label>.md` |
+| `pnpm ingest` | Ingest `data/raw/*.txt` |
+| `pnpm chat` | Terminal chatbot |
+| `pnpm security-probe` | Check what the public key can read |
 
----
+## Limits
 
-## How Hybrid Search Works
+- **Uploads:** at most 10 MB or 150,000 extracted characters per file. Guests get 3 uploads, 200 chunks and 20 messages.
+- **Free tier:** when the shared OpenRouter quota or the embedding budget runs out, users see "Free limit is over". Adding your own OpenRouter key in Settings lifts the chat limit.
 
-1. The user's query is embedded into a vector using OpenAI
-2. `pgvector` performs cosine similarity search to retrieve the top 10 semantically relevant chunks
-3. Those 10 chunks are re-ranked using BM25 keyword scoring against the original query terms
-4. The top 2 chunks are passed as context to the LLM
+## Project structure
 
-This approach combines the strengths of **semantic understanding** (vector search) and **exact keyword matching** (BM25), significantly improving retrieval precision over either method alone.
+```
+packages/rag-core/   chunking, embeddings, hybrid retrieval, keyword graph
+apps/web/            Next.js app: API routes, dashboard, /docs, Drizzle schema + migrations
+scripts/             eval, ingest, re-embed, benchmarks, security probe
+data/                sample docs, distractors, golden Q&A dataset with nuggets
+docs/                RESULTS.md, eval reports, benchmarks, feature checklist
+```
 
----
-
-## 📄s License
+## License
 
 MIT

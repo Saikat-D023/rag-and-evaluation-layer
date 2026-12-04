@@ -5,9 +5,13 @@ import { createClient } from "@/utils/supabase/server";
 import { db } from "@/db";
 import { chatSessions, chatMessages, profiles } from "@/db/schema";
 import { eq, and } from "drizzle-orm";
-import { GUEST_LIMITS, GUEST_MODELS, guestMessageCount } from "@/utils/guest";
-
-// Local OpenAI instances will be created using the provided user apiKey
+import { GUEST_LIMITS, FREE_MODELS, guestMessageCount } from "@/utils/guest";
+import {
+  friendlyError,
+  plural,
+  retrievalStep,
+  type PipelineStep,
+} from "@/utils/pipeline";
 
 export async function POST(req: Request) {
   const supabase = await createClient();
@@ -20,7 +24,15 @@ export async function POST(req: Request) {
   }
 
   try {
-    const { messages, sessionId: providedSessionId } = await req.json();
+    const {
+      messages,
+      sessionId: providedSessionId,
+      steps: wantSteps,
+      sources,
+    } = await req.json();
+    const scope: string[] = Array.isArray(sources)
+      ? sources.filter((s): s is string => typeof s === "string").slice(0, 20)
+      : [];
 
     const isGuest = user.is_anonymous === true;
     if (
@@ -40,12 +52,17 @@ export async function POST(req: Request) {
       : await db.query.profiles.findFirst({
           where: eq(profiles.id, user.id),
         });
-    const apiKey = profileRecord?.openaiApiKey || null;
+    const ownKey = !!profileRecord?.openrouterApiKey;
+    const chatKey =
+      profileRecord?.openrouterApiKey || process.env.OPENROUTER_API_KEY;
 
-    if (!apiKey && !process.env.OPENAI_API_KEY) {
+    if (!process.env.OPENAI_API_KEY || !chatKey) {
       return NextResponse.json(
-        { error: "OpenAI API key is required. Please set it in the Settings." },
-        { status: 400 },
+        {
+          error:
+            "Server is missing OPENAI_API_KEY (embeddings) or OPENROUTER_API_KEY (chat).",
+        },
+        { status: 500 },
       );
     }
 
@@ -90,118 +107,146 @@ export async function POST(req: Request) {
       content: lastMessage,
     });
 
-    // 3. Get the facts using your Hybrid logic
-    const contextResults = (await retrieveHybrid(
-      lastMessage,
-      3,
-      user.id,
-      apiKey || undefined,
-    )) as Array<{
-      id: string;
-      content: string;
-      metadata?: { source?: string; chunkIndex?: number };
-    }>;
+    const prepare = async (emit: (step: PipelineStep) => void) => {
+      const contextResults = await retrieveHybrid(lastMessage, 3, user.id, {
+        onStep: (s) => emit(retrievalStep(s, scope.length > 0)),
+        sources: scope,
+      });
 
-    // 4. Format context and extract citation metadata
-    const contextText = contextResults
-      .map((c) => `[ID: ${c.id}] Content: ${c.content}`)
-      .join("\n\n");
+      const contextText = contextResults
+        .map(
+          (c, i) =>
+            `[${i + 1}] (${c.metadata?.source ?? "Unknown"}, chunk ${c.metadata?.chunkIndex ?? "?"})\n${c.content}`,
+        )
+        .join("\n\n");
 
-    const citations = contextResults.map((c) => ({
-      id: c.id,
-      source: c.metadata?.source || "Unknown",
-      chunkIndex: c.metadata?.chunkIndex,
-    }));
+      const citations = contextResults.map((c, i) => ({
+        n: i + 1,
+        id: c.id,
+        source: c.metadata?.source || "Unknown",
+        chunkIndex: c.metadata?.chunkIndex,
+        snippet: c.content.slice(0, 600),
+        similarity: c.similarity,
+        foundBy: c.foundBy,
+      }));
 
-    // 5. Create a Stream
-    const completionMessages = [
-      {
-        role: "system" as const,
-        content: `You are a helpful and intelligent AI assistant.
-          Respond to the user naturally and directly. If context from documents is provided, use it to inform your answers and provide specific citations.
-          But if the context is empty or irrelevant to the user's question, freely answer the question using your own general knowledge.
+      const completionMessages = [
+        {
+          role: "system" as const,
+          content: `You are a helpful and intelligent AI assistant.
+          Respond to the user naturally and directly. If numbered context passages from the user's documents are provided, use them to inform your answer. Every sentence that uses information from a passage MUST end with that passage's number in square brackets, for example: "She works at Finlytics [1]. She knows Go and Kafka [2]." Use only the numbers shown below and never invent sources.
+          ${scope.length > 0 ? `The user has scoped this question to these documents: ${scope.join(", ")}. Treat them as the documents the question is about (for example, "me" in a resume refers to its owner).` : ""}
+          If the context is empty or irrelevant to the user's question, answer from your own general knowledge and do not cite.
 
           CONTEXT:
           ${contextText}`,
-      },
-      ...messages,
-    ];
+        },
+        ...messages,
+      ];
 
-    let model = "gpt-4o-mini";
-    let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk> | null =
-      null;
-    if (isGuest && process.env.OPENROUTER_API_KEY) {
-      try {
-        const openrouter = new OpenAI({
-          apiKey: process.env.OPENROUTER_API_KEY,
-          baseURL: "https://openrouter.ai/api/v1",
-        });
-        stream = await openrouter.chat.completions.create({
-          model: GUEST_MODELS[0],
-          models: GUEST_MODELS,
-          messages: completionMessages,
-          stream: true,
-        } as OpenAI.Chat.ChatCompletionCreateParamsStreaming);
-        model = GUEST_MODELS[0]!;
-      } catch (error: unknown) {
-        const status = (error as { status?: number }).status;
-        console.warn(
-          `[chat] free guest models unavailable (${status ?? "error"}), falling back to gpt-4o-mini`,
-        );
-      }
-    }
-    if (!stream) {
-      const openai = new OpenAI({
-        apiKey: apiKey || process.env.OPENAI_API_KEY,
+      emit({
+        id: "generate",
+        status: "active",
+        detail:
+          contextResults.length > 0
+            ? `Sending ${plural(contextResults.length, "chunk")} (${contextText.length.toLocaleString()} chars) + your question to an OpenRouter free model${ownKey ? " (your key)" : ""}`
+            : "No matching chunks, so answering from the model's general knowledge",
       });
-      stream = await openai.chat.completions.create({
-        model: "gpt-4o-mini",
+      const generateStartedAt = Date.now();
+
+      const openrouter = new OpenAI({
+        apiKey: chatKey,
+        baseURL: "https://openrouter.ai/api/v1",
+      });
+      const stream = (await openrouter.chat.completions.create({
+        model: FREE_MODELS[0],
+        models: FREE_MODELS,
         messages: completionMessages,
         stream: true,
+      } as OpenAI.Chat.ChatCompletionCreateParamsStreaming)) as AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
+      let model = FREE_MODELS[0]!;
+
+      const chunks = stream[Symbol.asyncIterator]();
+      const first = await chunks.next();
+      if (!first.done && first.value.model) model = first.value.model;
+      emit({
+        id: "generate",
+        status: "done",
+        detail: `${model} started answering`,
+        ms: Date.now() - generateStartedAt,
       });
+      return { citations, model, chunks, first };
+    };
+
+    const pump = async (
+      controller: ReadableStreamDefaultController<Uint8Array>,
+      { citations, model, chunks, first }: Awaited<ReturnType<typeof prepare>>,
+    ) => {
+      const metadataStr = JSON.stringify({ citations, sessionId, model });
+      controller.enqueue(encoder.encode(`metadata:${metadataStr}\n\n`));
+
+      let fullAssistantMessage = "";
+      for (let next = first; !next.done; next = await chunks.next()) {
+        const content = next.value.choices[0]?.delta?.content || "";
+        fullAssistantMessage += content;
+        controller.enqueue(encoder.encode(content));
+      }
+
+      try {
+        await db.insert(chatMessages).values({
+          sessionId,
+          role: "assistant",
+          content: fullAssistantMessage,
+          metadata: { citations, model },
+        });
+      } catch (error: unknown) {
+        const err = error as { message?: string };
+        console.error("Failed to save assistant message", err.message);
+      }
+    };
+
+    const encoder = new TextEncoder();
+
+    if (!wantSteps) {
+      const prepared = await prepare(() => {});
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            await pump(controller, prepared);
+            controller.close();
+          },
+        }),
+      );
     }
 
-    const chunks = stream[Symbol.asyncIterator]();
-    const first = await chunks.next();
-    if (!first.done && first.value.model) model = first.value.model;
-
-    // 6. Return as a ReadableStream and save Assistant message when done
-    const encoder = new TextEncoder();
-    const customStream = new ReadableStream({
-      async start(controller) {
-        // Send citations and sessionId first so the UI knows
-        const metadataStr = JSON.stringify({ citations, sessionId, model });
-        controller.enqueue(encoder.encode(`metadata:${metadataStr}\n\n`));
-
-        let fullAssistantMessage = "";
-
-        for (let next = first; !next.done; next = await chunks.next()) {
-          const content = next.value.choices[0]?.delta?.content || "";
-          fullAssistantMessage += content;
-          controller.enqueue(encoder.encode(content));
-        }
-
-        // Save Assistant Message
-        try {
-          await db.insert(chatMessages).values({
-            sessionId,
-            role: "assistant",
-            content: fullAssistantMessage,
-            metadata: { citations, model },
-          });
-        } catch (error: unknown) {
-          const err = error as { message?: string };
-          console.error("Failed to save assistant message", err.message);
-        }
-
-        controller.close();
-      },
-    });
-
-    return new Response(customStream);
+    return new Response(
+      new ReadableStream({
+        async start(controller) {
+          let closed = false;
+          const emit = (step: PipelineStep) => {
+            if (!closed)
+              controller.enqueue(
+                encoder.encode(`step:${JSON.stringify(step)}\n\n`),
+              );
+          };
+          try {
+            await pump(controller, await prepare(emit));
+          } catch (error: unknown) {
+            console.error("CHAT ERROR:", error);
+            controller.enqueue(
+              encoder.encode(
+                `error:${JSON.stringify({ error: friendlyError(error, { ownKey }) })}\n\n`,
+              ),
+            );
+          }
+          closed = true;
+          controller.close();
+        },
+      }),
+    );
   } catch (error: unknown) {
     console.error("CHAT ERROR:", error);
-    const message = error instanceof Error ? error.message : String(error);
+    const message = friendlyError(error);
     return NextResponse.json(
       { error: message, details: error },
       { status: 500 },

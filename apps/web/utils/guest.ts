@@ -4,7 +4,7 @@ import { chatMessages, chatSessions, documents, profiles } from "@/db/schema";
 import { SAMPLE_DOCUMENT_SOURCE } from "@repo/rag-core";
 
 export const GUEST_LIMITS = { messages: 20, uploads: 3, chunks: 200 } as const;
-export const GUEST_MODELS = [
+export const FREE_MODELS = [
   "nvidia/nemotron-3.5-super-vl:free",
   "google/gemma-4-31b-it:free",
   "google/gemma-4-26b-a4b-it:free",
